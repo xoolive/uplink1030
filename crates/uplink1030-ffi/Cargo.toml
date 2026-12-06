@@ -1,0 +1,31 @@
+[package]
+name = "uplink1030-ffi"
+description = "Swift (UniFFI) bindings for uplink1030: 1030 MHz interrogations received on an SDR"
+repository = "https://github.com/xoolive/uplink1030"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["staticlib", "lib"]
+name = "uplink1030_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+rs1030 = { path = "../rs1030" }
+desperado = { workspace = true, features = ["airspy", "spectrum"] }
+futures = "0.3"
+num-complex.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
+uniffi = "0.33"

@@ -2,6 +2,7 @@ pub mod bits;
 pub mod crc;
 pub mod decode;
 pub mod dsp;
+pub mod stream;
 
 pub use decode::{decode_frame, DecodedUplink, UplinkFormat};
 pub use dsp::demodulator::{demodulate_snippet, DemodError};

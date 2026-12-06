@@ -9,6 +9,5 @@ authors.workspace = true
 deku.workspace = true
 num-complex.workspace = true
 serde.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true
+# Events written in the CLI's field order.
+serde_json = { workspace = true, features = ["preserve_order"] }

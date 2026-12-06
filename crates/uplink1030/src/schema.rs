@@ -1,49 +1,6 @@
-//! Beta output normalization; no versioning or deduplication.
+//! Reading the beta output (normalized by `rs1030::stream`).
 
-use serde_json::{Map, Value};
-
-/// Move reception measurements to one observation. For ACAS broadcasts only,
-/// identify the transmitting aircraft by MID rather than the broadcast AP.
-/// Resolution messages keep their addressed target and separate MID sender.
-pub fn normalize_output(message: &mut Map<String, Value>) {
-    let mut observation = Map::new();
-    for key in ["rssi", "confidence"] {
-        if let Some(value) = message.remove(key) {
-            observation.insert(key.into(), value);
-        }
-    }
-    if !observation.is_empty() {
-        message
-            .entry("metadata")
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()
-            .expect("output metadata is an array")
-            .push(observation.into());
-    }
-    if message.get("uf").and_then(Value::as_str) != Some("16")
-        || message.get("kind").and_then(Value::as_str) != Some("acas_b")
-        || !message.contains_key("mid")
-    {
-        return;
-    }
-    let mid = message.remove("mid").unwrap();
-    if let Some(ap) = message.remove("icao24") {
-        // Preserve the actual AP field, including its broadcast value. It is
-        // no longer presented as the identity of an aircraft.
-        message.insert("ap".into(), ap);
-    }
-    // `known` was evaluated against AP, not against this sender's MID.
-    message.remove("known");
-    if let Some(sender) = mid.as_str().filter(|address| {
-        address.len() == 6
-            && address.bytes().all(|c| c.is_ascii_hexdigit())
-            && !address.eq_ignore_ascii_case("ffffff")
-            && *address != "000000"
-    }) {
-        message.insert("icao24".into(), sender.to_ascii_lowercase().into());
-        message.insert("address_role".into(), "sender".into());
-    }
-}
+use serde_json::Value;
 
 /// Activity can retain an unidentified broadcast under its actual AP address
 /// without putting that broadcast address back into the JSON aircraft identity.
@@ -70,6 +27,7 @@ pub fn observation<'a>(message: &'a Value, key: &str) -> &'a Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rs1030::stream::normalize_output;
     use serde_json::json;
 
     fn normalized(mut value: Value) -> Value {

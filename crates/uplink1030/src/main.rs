@@ -1,8 +1,6 @@
 use clap::Parser;
 use num_complex::Complex32;
-use rs1030::dsp::{
-    channel::ChannelFilter, receiver::Receiver, resample::RationalResampler, timing::UplinkTiming,
-};
+use rs1030::stream::{Options, Stream};
 use std::{
     collections::HashSet,
     sync::{
@@ -374,40 +372,28 @@ async fn run() -> Result<(), SourceError> {
         if source.sample_rate < rs1030::dsp::timing::MIN_UPLINK_SAMPLE_RATE_HZ {
             return Err("actual IQ rate must be at least 8 MS/s; upsampling cannot restore missing bandwidth".into());
         }
-        let decode_rate = requested_decode_rate.unwrap_or_else(|| {
-            if source.sample_rate.is_multiple_of(4_000_000) {
-                source.sample_rate
-            } else {
-                8_000_000
-            }
-        });
-        let timing = UplinkTiming::from_sample_rate(decode_rate)?;
-        if args.lowpass_hz >= decode_rate as f64 / 2. {
-            return Err("channel cutoff must fit below decoder-rate Nyquist".into());
-        }
-        let mut resampler = if decode_rate != source.sample_rate {
-            resampled_sources += 1;
-            Some(RationalResampler::new(source.sample_rate, decode_rate)?)
-        } else {
-            None
-        };
         let offset = args
             .frequency_offset_hz
-            .unwrap_or(1_030_000_000. - source.center_frequency as f64);
-        let mut channel = ChannelFilter::new(
+            .unwrap_or(rs1030::stream::UPLINK_HZ as f64 - source.center_frequency as f64);
+        let mut stream = Stream::new(
             source.sample_rate,
-            offset,
-            args.lowpass_hz,
-            !args.no_dc_removal,
+            source.center_frequency,
+            Options {
+                decode_rate: requested_decode_rate,
+                frequency_offset_hz: Some(offset),
+                lowpass_hz: args.lowpass_hz,
+                min_confidence: args.min_confidence,
+                p6_min_amplitude: args.p6_min_amplitude,
+                p6_first: !args.no_p6_first,
+                remove_dc: !args.no_dc_removal,
+                known: known.clone(),
+                known_only: args.known_only,
+            },
         )?;
-        let mut receiver = Receiver::new(
-            timing,
-            known.clone(),
-            args.min_confidence,
-            args.p6_min_amplitude,
-            !args.no_p6_first,
-        )
-        .with_known_only(args.known_only);
+        let decode_rate = stream.decode_rate();
+        if decode_rate != source.sample_rate {
+            resampled_sources += 1;
+        }
         let mut notch = args
             .notch_offset_hz
             .map(|f| NotchFilter::new(f, source.sample_rate))
@@ -418,12 +404,7 @@ async fn run() -> Result<(), SourceError> {
         let sample_rate = source.sample_rate;
         // Retain anchors through frame lookahead, timing searches and centered
         // FIR lookahead. Pruning happens after event emission, never before it.
-        let retain_input = ((timing.min_samples_long() + 32 * timing.samples_per_bit) as u128
-            * sample_rate as u128)
-            .div_ceil(decode_rate as u128) as usize
-            + 2 * resampler
-                .as_ref()
-                .map_or(0, RationalResampler::input_lookahead);
+        let retain_input = stream.input_lookahead();
         let mut context = EventContext {
             decode_rate,
             start,
@@ -470,22 +451,15 @@ async fn run() -> Result<(), SourceError> {
             if let Some(notch) = &mut notch {
                 notch.apply(&mut chunk);
             }
-            channel.apply(&mut chunk);
             samples += chunk.len();
-            let converted;
-            let decoding = if let Some(resampler) = &mut resampler {
-                converted = resampler.push(&chunk, false);
-                &converted[..]
-            } else {
-                &chunk[..]
-            };
-            total_decoder_samples += decoding.len();
-            for r in receiver.push(decoding, false) {
+            let before = stream.decoded_samples();
+            for r in stream.push(&mut chunk) {
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
                 emit(&mut output, r, &context)?;
             }
+            total_decoder_samples += stream.decoded_samples() - before;
             quit |= stopped.load(Ordering::Relaxed);
             if let Some(clock) = &mut context.arrivals {
                 clock.prune(samples);
@@ -499,22 +473,14 @@ async fn run() -> Result<(), SourceError> {
         })
         .await?;
         if !quit {
-            if let Some(resampler) = &mut resampler {
-                let tail = resampler.push(&[], true);
-                total_decoder_samples += tail.len();
-                for r in receiver.push(&tail, false) {
-                    if stopped.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    emit(&mut output, r, &context)?;
-                }
-            }
-            for r in receiver.push(&[], true) {
+            let before = stream.decoded_samples();
+            for r in stream.finish() {
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
                 emit(&mut output, r, &context)?;
             }
+            total_decoder_samples += stream.decoded_samples() - before;
         }
         quit |= stopped.load(Ordering::Relaxed);
         total_samples += samples;
@@ -548,11 +514,7 @@ fn emit(
     r: rs1030::dsp::receiver::Recovered,
     context: &EventContext,
 ) -> Result<(), SourceError> {
-    use serde_json::{Map, Value};
-    let round = |x: f64, digits: i32| {
-        let scale = 10f64.powi(digits);
-        (x * scale).round() / scale
-    };
+    use serde_json::Value;
     let p6 = r.detection.p6_sample;
     let seconds = p6 as f64 / context.decode_rate as f64;
     // jet1090 convention: `timestamp` is the reception time. Live sources use
@@ -562,25 +524,7 @@ fn emit(
         .reception_time(p6)
         .or(context.start.map(|start| start + seconds))
         .unwrap_or(seconds);
-    let mut value = Map::new();
-    value.insert("timestamp".into(), timestamp.into());
-    if let Value::Object(message) = serde_json::to_value(&r.message)? {
-        value.extend(message);
-    }
-    if context.known && r.address_validation != "all_call_address" {
-        value.insert(
-            "known".into(),
-            (r.address_validation == "known_address_match").into(),
-        );
-    }
-    let power = r.detection.signal_power as f64;
-    if power > 0. {
-        value.insert("rssi".into(), round(10. * power.log10(), 2).into());
-    }
-    value.insert(
-        "confidence".into(),
-        round(r.decision_confidence as f64, 3).into(),
-    );
+    let mut value = rs1030::stream::event(&r, timestamp, context.known)?;
     if context.debug {
         let debug = serde_json::json!({
             "seconds": seconds,
@@ -599,7 +543,6 @@ fn emit(
             value.extend(debug);
         }
     }
-    schema::normalize_output(&mut value);
     out.message(Value::Object(value))
 }
 

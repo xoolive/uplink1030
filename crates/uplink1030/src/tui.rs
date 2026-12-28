@@ -104,7 +104,8 @@ struct Entry<'a> {
     addressed: usize,
     targets: usize,
     codes: BTreeSet<&'a str>,
-    bds: Vec<(&'a str, usize)>,
+    /// Interval between requests, or their count, by register.
+    bds: BTreeMap<&'a str, String>,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Column {
@@ -123,30 +124,45 @@ enum Column {
     Codes,
     Rssi,
     Last,
-    BdsCount,
-    BdsRate,
+    /// One of `REGISTERS`.
+    Bds(&'static str),
+    OtherBds,
     Sites,
 }
+/// 98 % of the ground requests of eleven flights. The columns are fixed, so that
+/// they do not move with the traffic; the last three also fit narrower terminals.
+const REGISTERS: [&str; 6] = ["bds10", "bds17", "bds20", "bds40", "bds50", "bds60"];
 impl Column {
     fn list(panel: Panel, width: u16) -> Vec<Self> {
         use Column::*;
         match panel {
             Panel::Radars if width < 70 => vec![Code, AllCalls, Addressed, Targets, Scan, Last],
-            Panel::Radars if width < 120 => {
-                vec![Code, Count, AllCalls, Addressed, Targets, Scan, Last, Sites]
+            Panel::Radars => {
+                let mut columns = vec![Code, Count, AllCalls, Addressed, Targets, Scan, Last];
+                columns.extend(Self::registers(width));
+                columns.push(Sites);
+                columns
             }
-            Panel::Radars => vec![
-                Code, Count, AllCalls, Addressed, Targets, Scan, Last, BdsRate, Sites,
-            ],
             Panel::Aircraft if width < 70 => vec![Icao24, Count, Rate, Codes, Last],
-            Panel::Aircraft if width < 100 => {
-                vec![Icao24, Callsign, Heard, Count, Rate, Codes, Rssi, Last]
+            Panel::Aircraft => {
+                let mut columns = vec![Icao24, Callsign, Heard, Count, Rate, Codes, Rssi, Last];
+                columns.extend(Self::registers(width));
+                columns
             }
-            Panel::Aircraft => vec![
-                Icao24, Callsign, Heard, Count, Rate, Codes, Rssi, Last, BdsCount,
-            ],
             Panel::Tcas => vec![Icao24, Callsign, Heard, Sent, Received, Rssi, Last],
         }
+    }
+    fn registers(width: u16) -> Vec<Self> {
+        let first = match width {
+            ..100 => REGISTERS.len(),
+            100..120 => 3,
+            _ => 0,
+        };
+        let mut columns: Vec<_> = REGISTERS[first..].iter().map(|b| Self::Bds(b)).collect();
+        if width >= 140 {
+            columns.push(Self::OtherBds);
+        }
+        columns
     }
     /// The column of the default sort order.
     fn sorted(panel: Panel) -> Self {
@@ -172,8 +188,8 @@ impl Column {
             Self::Codes => "radars",
             Self::Rssi => "rssi",
             Self::Last => "last",
-            Self::BdsCount => "queried bds",
-            Self::BdsRate => "queried bds",
+            Self::Bds(register) => register,
+            Self::OtherBds => "other bds",
             Self::Sites => "sites?",
         }
     }
@@ -185,8 +201,9 @@ impl Column {
             Self::Heard | Self::Code | Self::Targets => 4,
             Self::Count | Self::Rate | Self::Sent | Self::Rssi => 5,
             Self::Codes => 14,
-            Self::BdsRate => 32,
-            Self::BdsCount | Self::Sites => return None,
+            Self::Bds(_) => 5,
+            Self::OtherBds => 18,
+            Self::Sites => return None,
         })
     }
     fn alignment(self) -> Alignment {
@@ -200,6 +217,7 @@ impl Column {
             | Self::Targets
             | Self::Scan
             | Self::Rssi
+            | Self::Bds(_)
             | Self::Last => Alignment::Right,
             Self::Heard => Alignment::Center,
             _ => Alignment::Left,
@@ -252,13 +270,12 @@ impl Column {
                     String::new()
                 }
             }
-            Self::BdsCount => fit(
-                e.bds.iter().map(|(b, n)| format!("BDS{b} ×{n}")),
-                "  ",
-                width,
-            ),
-            Self::BdsRate => fit(
-                e.bds.iter().map(|(b, n)| format!("BDS{b} {}/s", rate(*n))),
+            Self::Bds(register) => e.bds.get(&register[3..]).cloned().unwrap_or_default(),
+            Self::OtherBds => fit(
+                e.bds
+                    .iter()
+                    .filter(|(b, _)| !REGISTERS.iter().any(|r| r[3..] == ***b))
+                    .map(|(b, asked)| format!("{b} {asked}")),
                 "  ",
                 width,
             ),
@@ -416,7 +433,7 @@ impl Ui {
                     addressed: 0,
                     targets: 0,
                     codes: BTreeSet::new(),
-                    bds: vec![],
+                    bds: BTreeMap::new(),
                 };
                 let mut targets = BTreeSet::new();
                 let mut bds = BTreeMap::<&str, usize>::new();
@@ -434,8 +451,10 @@ impl Ui {
                     }
                 }
                 e.targets = targets.len();
-                e.bds = bds.into_iter().collect();
-                e.bds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                e.bds = bds
+                    .into_iter()
+                    .map(|(b, n)| (b, model.request(activity, b, None, n, panel)))
+                    .collect();
                 let callsign = activity
                     .latest
                     .as_ref()
@@ -974,7 +993,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("1090", "✓ address heard on 1090 MHz before the interrogation"),
         ("acft", "distinct candidate addresses, not verified aircraft"),
         ("scan", "seconds between bursts on a same aircraft; ~ from unverified addresses, ? mixed periods or single aircraft"),
-        ("BDS40 ×7", "BDS 4,0 requested 7 times in the window (UF4/5/20/21)"),
+        ("bds40", "BDS 4,0 requests: 5.0s, every 5 s to the same aircraft; ×7, seven in the window with no regular interval yet"),
         ("sites?", "catalogue hypotheses: codes are reused, a code alone does not identify a radar"),
         ("sent", "TCAS broadcasts, the only messages which name their sender"),
         ("received", "interrogated by the TCAS of another, unnamed aircraft"),
@@ -1338,6 +1357,40 @@ mod tests {
         // A smaller terminal still shows every panel.
         render(&mut ui, &model, (120, 30), &no_names);
         assert_eq!(heights(&ui), [5, 4, 20]);
+    }
+    #[test]
+    fn registers_have_fixed_columns_and_the_rare_ones_share_one() {
+        let mut model = Model::new(Default::default());
+        for i in 0..12 {
+            for bds in ["40", "05"] {
+                model.ingest(Message::parse(json!({"timestamp":100. + 5. * i as f64,"uf":"5","icao24":"394a0b","interrogator":"II3","bds":bds,"frame":"20970000b1c8a9"})).unwrap());
+            }
+        }
+        ingest(&mut model, 156., "394a0b", "II3");
+        let mut ui = Ui::default();
+        let mut lines = |width| render(&mut ui, &model, (width, 40), &no_names);
+        let cell = |lines: &[String], row: &str, header: &str| {
+            let line = lines.iter().position(|l| l.contains(header)).unwrap();
+            let chars = |l: &str| l.chars().collect::<Vec<_>>();
+            let at = lines[line].chars().collect::<String>();
+            let start = at[..at.find(header).unwrap()].chars().count();
+            let row = lines[line..].iter().find(|l| l.contains(row)).unwrap();
+            chars(row)[start..start + 5]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        };
+        let wide = lines(160);
+        assert_eq!(cell(&wide, "II3", "bds40"), "5.0s");
+        assert_eq!(cell(&wide, "II3", "bds20"), "×1");
+        assert_eq!(cell(&wide, "II3", "bds60"), "");
+        assert!(wide
+            .iter()
+            .any(|l| l.contains("394a0b") && l.contains("05 5.0s")));
+        assert_eq!(cell(&lines(100), "II3", "bds40"), "5.0s");
+        assert!(!lines(100).iter().any(|l| l.contains("bds20")));
+        assert!(!lines(80).iter().any(|l| l.contains("bds40")));
     }
     #[test]
     fn renders_at_every_size() {

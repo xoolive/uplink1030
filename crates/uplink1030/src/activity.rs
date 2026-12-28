@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_EVENTS: usize = 20_000;
 const HISTORY: f64 = 300.;
-type BurstKey = (Option<String>, Option<String>, String);
 
 /// Who talks to whom.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -16,6 +15,15 @@ pub enum Panel {
     Aircraft,
     /// Aircraft interrogated by, or broadcasting to, other aircraft.
     Tcas,
+}
+impl Panel {
+    /// Intervals needed for a recurrence: a radar mixes many aircraft.
+    fn support(self) -> usize {
+        match self {
+            Self::Radars => 10,
+            _ => 3,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +158,21 @@ pub struct Activity {
     pub truncated: bool,
     bursts: BTreeMap<String, Burst>,
     gaps: VecDeque<Gap>,
+    /// Requests of one register by one code to one aircraft: last and burst onset.
+    requests: BTreeMap<(String, String, String), (f64, f64)>,
+    request_gaps: VecDeque<RequestGap>,
+}
+struct RequestGap {
+    time: f64,
+    interval: f64,
+    code: String,
+    bds: String,
+}
+/// How often a register is asked to the same aircraft.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Recurrence {
+    pub period: f64,
+    pub support: usize,
 }
 struct Burst {
     last: f64,
@@ -221,7 +244,64 @@ impl Activity {
                 self.truncated = true;
             }
         }
+        if let (false, Some(code), Some(bds)) = (m.air_to_air(), &m.code, &m.bds) {
+            let key = (m.address.clone(), code.clone(), bds.clone());
+            if let Some((last, onset)) = self.requests.get_mut(&key) {
+                if now - *last > 0.5 {
+                    let interval = now - *onset;
+                    if interval > 2. && interval < 20. {
+                        self.request_gaps.push_back(RequestGap {
+                            time: now,
+                            interval,
+                            code: key.1,
+                            bds: key.2,
+                        });
+                    }
+                    *onset = now;
+                }
+                *last = now;
+            } else if self.requests.len() < MAX_EVENTS {
+                self.requests.insert(key, (now, now));
+            }
+            if self.request_gaps.len() > MAX_EVENTS {
+                self.request_gaps.pop_front();
+            }
+        }
         self.latest = Some(m.clone());
+    }
+    /// Time between two requests of a register to the same aircraft, over the last
+    /// five minutes: the median of the most common interval (within 0.15 s), when
+    /// it has `support` intervals and half of them all. Missed requests give
+    /// multiples of the period, and several radars sharing a code give none.
+    pub fn recurrence(
+        &self,
+        now: f64,
+        bds: &str,
+        code: Option<&str>,
+        support: usize,
+    ) -> Option<Recurrence> {
+        let mut gaps: Vec<f64> = self
+            .request_gaps
+            .iter()
+            .filter(|g| now - g.time < HISTORY && g.bds == bds)
+            .filter(|g| code.is_none_or(|code| g.code == code))
+            .map(|g| g.interval)
+            .collect();
+        gaps.sort_by(f64::total_cmp);
+        let mut best = 0..0;
+        let mut end = 0;
+        for start in 0..gaps.len() {
+            while end < gaps.len() && gaps[end] - gaps[start] <= 0.3 {
+                end += 1;
+            }
+            if end - start > best.len() {
+                best = start..end;
+            }
+        }
+        (best.len() >= support.max(1) && best.len() * 2 >= gaps.len()).then(|| Recurrence {
+            period: gaps[best.start + best.len() / 2],
+            support: best.len(),
+        })
     }
     /// Whether the address was heard on 1090 MHz.
     pub fn heard(&self) -> bool {
@@ -237,6 +317,14 @@ impl Activity {
             self.gaps.pop_front();
         }
         self.bursts.retain(|_, b| now - b.last < HISTORY);
+        while self
+            .request_gaps
+            .front()
+            .is_some_and(|g| g.time <= now - HISTORY)
+        {
+            self.request_gaps.pop_front();
+        }
+        self.requests.retain(|_, r| now - r.0 < HISTORY);
     }
     pub fn scan(&self, now: f64) -> Option<Scan> {
         let all: Vec<_> = self
@@ -434,14 +522,26 @@ impl Model {
             .iter()
             .filter(|e| self.now - e.time < self.settings.window)
     }
+    /// "5.0s" when a register is asked regularly, else the count in the window: "×7".
+    pub fn request(
+        &self,
+        a: &Activity,
+        bds: &str,
+        code: Option<&str>,
+        n: usize,
+        panel: Panel,
+    ) -> String {
+        match a.recurrence(self.now, bds, code, panel.support()) {
+            Some(r) => format!("{:.1}s", r.period),
+            None => format!("×{n}"),
+        }
+    }
     /// Label and value pairs; an empty label continues the previous field.
     pub fn describe(&self, a: &Activity, panel: Panel) -> Vec<(String, String)> {
         let mut ufs = BTreeMap::<u8, usize>::new();
         let mut bds = BTreeMap::<String, usize>::new();
         let mut targets = BTreeSet::new();
         let mut known = BTreeSet::new();
-        let mut onsets: BTreeMap<BurstKey, (f64, f64)> = BTreeMap::new();
-        let mut intervals: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut per_code: BTreeMap<String, (usize, BTreeMap<String, usize>)> = BTreeMap::new();
         for e in self.recent(a) {
             *ufs.entry(e.uf).or_default() += 1;
@@ -460,19 +560,6 @@ impl Model {
             }
             if let Some(b) = &e.bds {
                 *bds.entry(b.clone()).or_default() += 1;
-                let key = (e.code.clone(), e.address.clone(), b.clone());
-                if let Some((last, onset)) = onsets.get_mut(&key) {
-                    if e.time - *last > 0.5 {
-                        intervals
-                            .entry(b.clone())
-                            .or_default()
-                            .push(e.time - *onset);
-                        *onset = e.time;
-                    }
-                    *last = e.time;
-                } else {
-                    onsets.insert(key, (e.time, e.time));
-                }
             }
         }
         let rate = |n: usize| format!("{:.2}", n as f64 / self.denominator());
@@ -550,7 +637,7 @@ impl Model {
             for (code, (n, registers)) in per_code {
                 let registers: Vec<_> = registers
                     .iter()
-                    .map(|(b, n)| format!("BDS{b} {}/s", rate(*n)))
+                    .map(|(b, n)| format!("BDS{b} {}", self.request(a, b, Some(&code), *n, panel)))
                     .collect();
                 field(
                     &code,
@@ -563,9 +650,10 @@ impl Model {
             }
         }
         for (b, n) in bds {
-            let mut gaps = intervals.remove(&b).unwrap_or_default();
-            gaps.sort_by(f64::total_cmp);
-            let mut value = format!("{} req/s", rate(n));
+            let mut value = match a.recurrence(self.now, &b, None, panel.support()) {
+                Some(r) => format!("every {:.2}s (n={}) · ×{n}", r.period, r.support),
+                None => format!("×{n}"),
+            };
             if panel == Panel::Radars {
                 let count = self
                     .recent(a)
@@ -574,13 +662,6 @@ impl Model {
                     .collect::<BTreeSet<_>>()
                     .len();
                 value.push_str(&format!(" · {count} aircraft"));
-            }
-            if !gaps.is_empty() {
-                value.push_str(&format!(
-                    " · every {:.2}s (n={})",
-                    gaps[gaps.len() / 2],
-                    gaps.len()
-                ));
             }
             field(&format!("bds {b}"), value);
         }
@@ -715,6 +796,55 @@ mod tests {
         assert_eq!(m.confirmed_share(), Some(0.75));
         m.advance(170.);
         assert_eq!((m.rejected_share(), m.confirmed_share()), (None, None));
+    }
+    #[test]
+    fn register_requests_recur_per_aircraft_and_code() {
+        let mut m = Model::new(Settings::default());
+        let ask = |m: &mut Model, t: f64, address: &str, code: &str, bds: &str| {
+            m.ingest(Message::parse(json!({"timestamp":t,"uf":"5","icao24":address,"interrogator":code,"bds":bds,"frame":"20970000b1c8a9"})).unwrap());
+        };
+        // As II3 on 28 October: BDS50 on every second visit; one visit is missed,
+        // each request is repeated, and aircraft are not visited together.
+        for i in 0..12 {
+            let t = 100. + 5. * i as f64;
+            for (k, address) in ["394a0b", "3991ea"].iter().enumerate() {
+                let t = t + 1.3 * k as f64;
+                if i != 5 {
+                    ask(&mut m, t, address, "II3", "40");
+                    ask(&mut m, t + 0.01, address, "II3", "40");
+                }
+                if i % 2 == 0 {
+                    ask(&mut m, t + 0.02, address, "II3", "50");
+                }
+            }
+        }
+        // Another radar in between must not halve the period.
+        ask(&mut m, 157.6, "394a0b", "II5", "40");
+        let period = |a: &Activity, bds, n| {
+            a.recurrence(m.now, bds, None, n)
+                .map(|r| (r.period * 10.).round() / 10.)
+        };
+        assert_eq!(period(&m.radars["II3"], "40", 10), Some(5.));
+        assert_eq!(period(&m.radars["II3"], "50", 10), Some(10.));
+        assert_eq!(period(&m.aircraft["394a0b"], "40", 3), Some(5.));
+        assert_eq!(
+            m.aircraft["394a0b"].recurrence(m.now, "40", Some("II5"), 3),
+            None
+        );
+        assert_eq!(period(&m.radars["II3"], "60", 1), None);
+        let radar = &m.radars["II3"];
+        assert_eq!(m.request(radar, "50", None, 12, Panel::Radars), "10.0s");
+        assert_eq!(m.request(radar, "17", None, 2, Panel::Radars), "×2");
+    }
+    #[test]
+    fn irregular_requests_have_no_recurrence() {
+        let mut m = Model::new(Settings::default());
+        let mut t = 100.;
+        for gap in [2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 3.5, 5.5, 7.5, 2.5] {
+            t += gap;
+            m.ingest(msg(t, 4, "394a0b", "II0"));
+        }
+        assert_eq!(m.radars["II0"].recurrence(m.now, "20", None, 1), None);
     }
     #[test]
     fn silence_expires_rows_and_rates_use_capture_time() {

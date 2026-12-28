@@ -4,7 +4,7 @@ use crate::{
     downlink::Downlink,
     redis::Publisher,
     source::SourceError,
-    tui::{Action, Ui},
+    tui::{Action, End, Status, Ui},
 };
 use crossterm::{
     event::{self, Event, KeyEventKind},
@@ -61,17 +61,16 @@ impl Write for AppendWriter {
     }
 }
 
-fn candidate_names(candidates: &[String]) -> String {
+/// Short names of the catalogue candidates: "Name: remark | evidence…" keeps the name.
+fn candidate_names(candidates: &[String]) -> Vec<String> {
     let mut names: Vec<_> = candidates
         .iter()
-        .map(|candidate| format!("{}?", candidate.split(" | ").next().unwrap_or("unknown")))
+        .filter_map(|candidate| candidate.split(" | ").next())
+        .map(|name| name.split(": ").next().unwrap_or(name).to_owned())
         .collect();
     names.sort();
-    if names.is_empty() {
-        "unknown".into()
-    } else {
-        names.join("\n")
-    }
+    names.dedup();
+    names
 }
 pub struct Output {
     writer: Option<Box<dyn Write>>,
@@ -88,11 +87,15 @@ pub struct Output {
     track_activity: bool,
     sites: BTreeMap<String, Vec<String>>,
     pub replay: bool,
+    /// The source is a file: it has an end, and can be read again.
+    pub file: bool,
     pub paused: bool,
     pub speed: f64,
     pub restart: bool,
     pub counts: BTreeMap<u8, usize>,
     pub decoded: usize,
+    rejected: usize,
+    noise: Option<f64>,
 }
 impl Output {
     pub fn new(
@@ -124,11 +127,14 @@ impl Output {
             track_activity: interactive,
             sites: BTreeMap::new(),
             replay: false,
+            file: false,
             paused: false,
             speed: 1.,
             restart: false,
             counts: BTreeMap::new(),
             decoded: 0,
+            rejected: 0,
+            noise: None,
         };
         if interactive {
             terminal::enable_raw_mode()?;
@@ -215,6 +221,8 @@ impl Output {
     pub fn reset_view(&mut self) {
         self.model = Model::new(self.model.settings.clone());
         self.ui = Ui::default();
+        self.rejected = 0;
+        self.noise = None;
     }
     pub fn reset_activity(&mut self) {
         self.reset_view();
@@ -226,6 +234,17 @@ impl Output {
         if self.track_activity {
             self.model.advance(time);
         }
+    }
+    /// Signals rejected so far by the receiver of the current source, and noise in dB.
+    pub fn reception(&mut self, rejected: usize, noise: Option<f64>) {
+        if self.track_activity {
+            let new = rejected.saturating_sub(self.rejected);
+            if new > 0 {
+                self.model.reject(new);
+            }
+        }
+        self.rejected = rejected;
+        self.noise = noise;
     }
     pub fn message(&mut self, mut value: Value) -> Result<(), SourceError> {
         if let (Some(downlink), Value::Object(event)) = (&mut self.downlink, &mut value) {
@@ -271,19 +290,27 @@ impl Output {
         if self.screen.is_none() {
             return Ok(true);
         }
+        // Decoding an IQ file again would record or publish its events twice, and
+        // find a --downlink recording already read to its end.
+        let restart = self.replay
+            || (ended
+                && self.file
+                && self.writer.is_none()
+                && self.redis.is_none()
+                && self.downlink.is_none());
         let sites = &self.sites;
         let names = |code: &str| {
             sites
                 .get(code)
                 .map(|v| candidate_names(v))
-                .unwrap_or_else(|| "unknown".into())
+                .unwrap_or_default()
         };
         while event::poll(Duration::ZERO)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Release {
                     continue;
                 }
-                match self.ui.key(key, &self.model, &names, self.replay) {
+                match self.ui.key(key, &self.model, &names, self.replay, restart) {
                     Action::Quit => return Ok(false),
                     Action::Pause => self.paused = !self.paused,
                     Action::Faster => self.speed = (self.speed.max(0.125) * 2.).min(1024.),
@@ -296,48 +323,38 @@ impl Output {
         if ended || self.last_draw.elapsed() >= Duration::from_millis(100) {
             self.model.expire();
             let mode = if self.redis_waiting {
-                "REDIS WAIT"
+                "redis wait"
             } else if ended {
-                "EOF"
+                "ended"
             } else if self.replay && self.paused {
-                "PAUSED"
+                "paused"
             } else if self.replay {
-                "REPLAY"
+                "replay"
+            } else if self.file {
+                "decoding"
             } else {
-                "RECEIVE"
-            };
-            let mode = match &self.downlink {
-                Some(downlink) => format!("{mode} · {}", downlink.summary(self.model.now)),
-                None => mode.to_owned(),
+                "receiving"
             };
             let filename = std::path::Path::new(source)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(source);
-            let status = format!(
-                "{mode} {:.1}s{} | {}",
+            let status = Status {
+                mode,
                 seconds,
-                if self.replay {
-                    format!(" {}×", self.speed)
-                } else {
-                    String::new()
-                },
-                filename
-            );
+                speed: self.replay.then_some(self.speed),
+                noise: self.noise,
+                downlink: self.downlink.as_ref().map(|d| d.summary(self.model.now)),
+                source: filename,
+                end: ended.then_some(End {
+                    file: self.file || self.replay,
+                    restart,
+                }),
+            };
             let hints = |code: &str| {
-                sites
-                    .get(code)
-                    .map(|v| {
-                        v.iter()
-                            .map(|s| format!("Catalogue candidate: {s}"))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        vec![
-                            "No catalogue assignment candidate. Code alone cannot locate a radar."
-                                .into(),
-                        ]
-                    })
+                sites.get(code).cloned().unwrap_or_else(|| {
+                    vec!["no catalogue candidate | a code alone cannot locate a radar".into()]
+                })
             };
             self.screen
                 .as_mut()
@@ -380,11 +397,14 @@ mod tests {
     use super::*;
     #[test]
     fn names_list_all_candidates_without_provenance_or_claim_counts() {
-        assert_eq!(candidate_names(&[]), "unknown");
+        assert!(candidate_names(&[]).is_empty());
         assert_eq!(
-            candidate_names(&["Beta | source b".into(), "Alpha | source a".into()]),
-            "Alpha?\nBeta?"
+            candidate_names(&[
+                "Beta: airport radar | source b".into(),
+                "Alpha | source a".into(),
+                "Alpha | source c".into()
+            ]),
+            ["Alpha", "Beta"]
         );
-        assert_eq!(candidate_names(&["Alpha | historical".into()]), "Alpha?");
     }
 }

@@ -6,6 +6,18 @@ const MAX_EVENTS: usize = 20_000;
 const HISTORY: f64 = 300.;
 type BurstKey = (Option<String>, Option<String>, String);
 
+/// Who talks to whom.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Panel {
+    /// Ground radars, by interrogator code.
+    #[default]
+    Radars,
+    /// Aircraft interrogated by radars.
+    Aircraft,
+    /// Aircraft interrogated by, or broadcasting to, other aircraft.
+    Tcas,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub window: f64,
@@ -44,6 +56,9 @@ pub struct Message {
     pub code: Option<String>,
     pub bds: Option<String>,
     pub known: Option<bool>,
+    /// The address is that of the transmitter: TCAS broadcasts only, any other
+    /// interrogation names its target.
+    pub sent: bool,
     pub value: Value,
 }
 impl Message {
@@ -57,6 +72,7 @@ impl Message {
             .and_then(|s| s.parse::<u8>().ok())
             .filter(|u| *u <= 31)
             .ok_or("expected flat string uf in 0..31")?;
+        let sent = uf == 16 && value["kind"] == "acas_b";
         let address = crate::schema::activity_address(&value)
             .filter(|s| s.len() == 6 && s.bytes().all(|c| c.is_ascii_hexdigit()))
             .ok_or("expected six-digit icao24")?
@@ -91,11 +107,15 @@ impl Message {
             code: if uf == 0 { None } else { code },
             bds,
             known,
+            sent,
             value,
         })
     }
     pub fn addressed(&self) -> bool {
         self.uf != 11 && self.address != "ffffff"
+    }
+    pub fn air_to_air(&self) -> bool {
+        matches!(self.uf, 0 | 16)
     }
 }
 pub fn valid_code(s: &str) -> bool {
@@ -119,6 +139,7 @@ pub struct Observation {
     pub code: Option<String>,
     pub bds: Option<String>,
     pub known: bool,
+    pub sent: bool,
 }
 #[derive(Default)]
 pub struct Activity {
@@ -161,6 +182,7 @@ impl Activity {
             code: m.code.clone(),
             bds: m.bds.clone(),
             known: m.known == Some(true),
+            sent: m.sent,
         });
         if self.events.len() > MAX_EVENTS {
             self.events.pop_front();
@@ -200,6 +222,12 @@ impl Activity {
             }
         }
         self.latest = Some(m.clone());
+    }
+    /// Whether the address was heard on 1090 MHz.
+    pub fn heard(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|m| m.value["seen_1090"].as_bool() == Some(true))
     }
     fn prune(&mut self, now: f64, window: f64) {
         while self.events.front().is_some_and(|e| e.time <= now - window) {
@@ -270,8 +298,11 @@ pub struct Model {
     pub start: Option<f64>,
     pub radars: BTreeMap<String, Activity>,
     pub aircraft: BTreeMap<String, Activity>,
+    pub tcas: BTreeMap<String, Activity>,
     pub total: usize,
     pub unattributed: usize,
+    /// Time, valid messages and rejected signals.
+    received: VecDeque<(f64, usize, usize)>,
     last_prune: f64,
 }
 impl Model {
@@ -282,6 +313,8 @@ impl Model {
             start: None,
             radars: BTreeMap::new(),
             aircraft: BTreeMap::new(),
+            tcas: BTreeMap::new(),
+            received: VecDeque::new(),
             total: 0,
             unattributed: 0,
             last_prune: f64::NEG_INFINITY,
@@ -303,15 +336,72 @@ impl Model {
         self.last_prune = self.now;
         self.radars
             .retain(|_, a| self.now - a.last < self.settings.radar_ttl);
-        self.aircraft
-            .retain(|_, a| self.now - a.last < self.settings.aircraft_ttl);
-        for a in self.radars.values_mut().chain(self.aircraft.values_mut()) {
+        for aircraft in [&mut self.aircraft, &mut self.tcas] {
+            aircraft.retain(|_, a| self.now - a.last < self.settings.aircraft_ttl);
+        }
+        for a in self
+            .radars
+            .values_mut()
+            .chain(self.aircraft.values_mut())
+            .chain(self.tcas.values_mut())
+        {
             a.prune(self.now, self.settings.window);
+        }
+        let start = self.now - self.settings.window;
+        while self.received.front().is_some_and(|r| r.0 <= start) {
+            self.received.pop_front();
+        }
+    }
+    /// Signals which looked like interrogations but were not decoded.
+    pub fn reject(&mut self, signals: usize) {
+        self.count(0, signals);
+    }
+    /// One entry per tenth of a second is enough for shares over the window.
+    fn count(&mut self, messages: usize, rejected: usize) {
+        match self.received.back_mut() {
+            Some(r) if self.now - r.0 < 0.1 => {
+                r.1 += messages;
+                r.2 += rejected;
+            }
+            _ => self.received.push_back((self.now, messages, rejected)),
+        }
+    }
+    /// Share of the signals of the window which were not decoded.
+    pub fn rejected_share(&self) -> Option<f64> {
+        let messages: usize = self.received.iter().map(|r| r.1).sum();
+        let rejected: usize = self.received.iter().map(|r| r.2).sum();
+        (rejected > 0).then(|| rejected as f64 / (messages + rejected) as f64)
+    }
+    /// Share of the addressed messages of the window whose address was heard on
+    /// 1090 MHz or came more than once: uplink addresses have no other check.
+    pub fn confirmed_share(&self) -> Option<f64> {
+        let (mut confirmed, mut all) = (0, 0);
+        for a in self.aircraft.values().chain(self.tcas.values()) {
+            let n = self.recent(a).count();
+            all += n;
+            if a.total > 1 || a.heard() {
+                confirmed += n;
+            }
+        }
+        (all > 0).then(|| confirmed as f64 / all as f64)
+    }
+    pub fn panel(&self, panel: Panel) -> &BTreeMap<String, Activity> {
+        match panel {
+            Panel::Radars => &self.radars,
+            Panel::Aircraft => &self.aircraft,
+            Panel::Tcas => &self.tcas,
         }
     }
     pub fn ingest(&mut self, m: Message) {
         self.advance(m.time);
+        // Recordings made before the receiver checked its alignment contain
+        // misread frames reported as UF24.
+        if m.uf >= 24 && m.known != Some(true) {
+            self.reject(1);
+            return;
+        }
         self.total += 1;
+        self.count(1, 0);
         if let Some(code) = &m.code {
             let row = self.radars.entry(code.clone()).or_default();
             if self.now - row.last >= self.settings.radar_ttl {
@@ -322,7 +412,12 @@ impl Model {
             self.unattributed += 1;
         }
         if m.addressed() {
-            let row = self.aircraft.entry(m.address.clone()).or_default();
+            let rows = if m.air_to_air() {
+                &mut self.tcas
+            } else {
+                &mut self.aircraft
+            };
+            let row = rows.entry(m.address.clone()).or_default();
             if self.now - row.last >= self.settings.aircraft_ttl {
                 *row = Activity::default();
             }
@@ -339,10 +434,10 @@ impl Model {
             .iter()
             .filter(|e| self.now - e.time < self.settings.window)
     }
-    pub fn describe(&self, a: &Activity) -> Vec<String> {
+    /// Label and value pairs; an empty label continues the previous field.
+    pub fn describe(&self, a: &Activity, panel: Panel) -> Vec<(String, String)> {
         let mut ufs = BTreeMap::<u8, usize>::new();
         let mut bds = BTreeMap::<String, usize>::new();
-        let mut codes = BTreeSet::new();
         let mut targets = BTreeSet::new();
         let mut known = BTreeSet::new();
         let mut onsets: BTreeMap<BurstKey, (f64, f64)> = BTreeMap::new();
@@ -351,7 +446,6 @@ impl Model {
         for e in self.recent(a) {
             *ufs.entry(e.uf).or_default() += 1;
             if let Some(code) = &e.code {
-                codes.insert(code);
                 let (n, registers) = per_code.entry(code.clone()).or_default();
                 *n += 1;
                 if let Some(b) = &e.bds {
@@ -381,109 +475,189 @@ impl Model {
                 }
             }
         }
-        let mut lines = vec![
+        let rate = |n: usize| format!("{:.2}", n as f64 / self.denominator());
+        let mut fields: Vec<(String, String)> = vec![];
+        let mut field = |label: &str, value: String| fields.push((label.to_owned(), value));
+        field(
+            "activity",
             format!(
-                "Window {:.0}s | {:.2} msg/s | {} events since row appeared{}",
+                "{} msg/s over {:.0}s · {} since row appeared{}",
+                rate(self.recent(a).count()),
                 self.settings.window,
-                self.recent(a).count() as f64 / self.denominator(),
                 a.total,
                 if a.truncated {
-                    " | capped: rates are lower bounds"
+                    " · capped: rates are lower bounds"
                 } else {
                     ""
                 }
             ),
-            format!(
-                "Targets: {} candidate addresses ({} known) | Codes: {}",
-                targets.len(),
-                known.len(),
-                codes.into_iter().cloned().collect::<Vec<_>>().join(" ")
-            ),
-            format!(
-                "UF: {}",
-                ufs.iter()
-                    .map(|(u, n)| format!("{u}:{n}"))
-                    .collect::<Vec<_>>()
-                    .join("  ")
-            ),
-        ];
-        for (code, (n, registers)) in per_code {
-            lines.push(format!(
-                "{code}: {:.2} msg/s | BDS req/s: {}",
-                n as f64 / self.denominator(),
-                registers
+        );
+        if panel == Panel::Tcas {
+            let sent = self.recent(a).filter(|e| e.sent).count();
+            let received = self.recent(a).count() - sent;
+            field(
+                "tcas",
+                format!("{sent} broadcasts sent · {received} interrogations received"),
+            );
+            if received > 0 {
+                field(
+                    "",
+                    "the interrogating aircraft is not in the message".into(),
+                );
+            }
+        }
+        if panel == Panel::Radars {
+            field(
+                "aircraft",
+                format!(
+                    "{} candidate addresses, {} known",
+                    targets.len(),
+                    known.len()
+                ),
+            );
+            if let Some(s) = a.scan(self.now) {
+                field(
+                    "scan",
+                    format!(
+                        "{}{:.3}s · {:.1} rpm{}",
+                        if s.known { "" } else { "~" },
+                        s.period,
+                        60. / s.period,
+                        if s.ambiguous {
+                            " · ambiguous, possible missed scans"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                field(
+                    "",
+                    format!(
+                        "{} intervals on {} aircraft, IQR {:.3}s",
+                        s.support, s.targets, s.iqr
+                    ),
+                );
+            }
+        }
+        field(
+            "uf",
+            ufs.iter()
+                .map(|(u, n)| format!("{u}×{n}"))
+                .collect::<Vec<_>>()
+                .join("  "),
+        );
+        if panel == Panel::Aircraft {
+            for (code, (n, registers)) in per_code {
+                let registers: Vec<_> = registers
                     .iter()
-                    .map(|(b, n)| format!("{b}={:.2}", *n as f64 / self.denominator()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ));
+                    .map(|(b, n)| format!("BDS{b} {}/s", rate(*n)))
+                    .collect();
+                field(
+                    &code,
+                    if registers.is_empty() {
+                        format!("{} msg/s", rate(n))
+                    } else {
+                        format!("{} msg/s · {}", rate(n), registers.join("  "))
+                    },
+                );
+            }
         }
         for (b, n) in bds {
             let mut gaps = intervals.remove(&b).unwrap_or_default();
             gaps.sort_by(f64::total_cmp);
-            let recurrence = if gaps.is_empty() {
-                "unknown".into()
-            } else {
-                format!("{:.2}s (n={})", gaps[gaps.len() / 2], gaps.len())
-            };
-            let target_count = self
-                .recent(a)
-                .filter(|e| e.bds.as_ref() == Some(&b))
-                .filter_map(|e| e.address.as_ref())
-                .collect::<BTreeSet<_>>()
-                .len();
-            lines.push(format!("BDS {b}: {:.2} req/s | {target_count} targets | per-target burst interval {recurrence}", n as f64 / self.denominator()));
-        }
-        if let Some(s) = a.scan(self.now) {
-            lines.push(format!(
-                "Scan {}{:.3}s / {:.1} RPM | n={} targets={} IQR={:.3}s{}",
-                if s.known { "" } else { "candidate " },
-                s.period,
-                60. / s.period,
-                s.support,
-                s.targets,
-                s.iqr,
-                if s.ambiguous {
-                    " | AMBIGUOUS / possible missed scans"
-                } else {
-                    ""
-                }
-            ));
+            let mut value = format!("{} req/s", rate(n));
+            if panel == Panel::Radars {
+                let count = self
+                    .recent(a)
+                    .filter(|e| e.bds.as_ref() == Some(&b))
+                    .filter_map(|e| e.address.as_ref())
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                value.push_str(&format!(" · {count} aircraft"));
+            }
+            if !gaps.is_empty() {
+                value.push_str(&format!(
+                    " · every {:.2}s (n={})",
+                    gaps[gaps.len() / 2],
+                    gaps.len()
+                ));
+            }
+            field(&format!("bds {b}"), value);
         }
         if let Some(m) = &a.latest {
-            lines.push(format!(
-                "Latest UF{} | {} | confidence {} | RSSI {} dB",
-                m.uf,
-                match m.known {
-                    _ if m.uf == 11 => "all-call (not an aircraft)",
-                    Some(true) => "known address",
-                    Some(false) => "unverified address",
-                    None => "address support unknown",
-                },
-                crate::schema::observation(&m.value, "confidence"),
-                crate::schema::observation(&m.value, "rssi")
-            ));
-            if m.value["seen_1090"].as_bool() == Some(true) {
-                lines.push(format!(
-                    "1090: heard {}s before{}",
-                    m.value["seen_1090_age"]
-                        .as_f64()
-                        .map_or("?".into(), |a| format!("{a:.1}")),
-                    m.value["callsign"]
-                        .as_str()
-                        .map(|c| format!(" | callsign {c}"))
-                        .unwrap_or_default()
-                ));
-            } else if m.value["seen_1090"].as_bool() == Some(false) {
-                lines.push("1090: not heard (candidate address, possibly a decoding error)".into());
+            let observed = |key| match crate::schema::observation(&m.value, key).as_f64() {
+                Some(v) => v.to_string(),
+                None => "unknown".into(),
+            };
+            field(
+                "latest",
+                format!(
+                    "UF{} · {}",
+                    m.uf,
+                    match m.known {
+                        _ if m.uf == 11 => "all-call (not an aircraft)",
+                        Some(true) => "known address",
+                        Some(false) => "unverified address",
+                        None => "address support unknown",
+                    },
+                ),
+            );
+            field(
+                "",
+                format!(
+                    "rssi {} dB · confidence {}",
+                    observed("rssi"),
+                    observed("confidence")
+                ),
+            );
+            field("frame", m.value["frame"].as_str().unwrap_or("").to_owned());
+            match m.value["seen_1090"].as_bool() {
+                Some(true) => field(
+                    "1090",
+                    format!(
+                        "heard {}s before{}",
+                        m.value["seen_1090_age"]
+                            .as_f64()
+                            .map_or("?".into(), |a| format!("{a:.1}")),
+                        m.value["callsign"]
+                            .as_str()
+                            .map(|c| format!(" · {c}"))
+                            .unwrap_or_default()
+                    ),
+                ),
+                Some(false) => field(
+                    "1090",
+                    "not heard (candidate address, possibly a decoding error)".into(),
+                ),
+                None => (),
             }
-            lines.push(format!(
-                "Frame: {}",
-                m.value["frame"].as_str().unwrap_or("")
-            ));
-            lines.push(format!("Decoded: {}", m.value));
+            // Everything else in the event, without repeating the fields above.
+            const SHOWN: [&str; 10] = [
+                "timestamp",
+                "frame",
+                "uf",
+                "rssi",
+                "confidence",
+                "metadata",
+                "seen_1090",
+                "seen_1090_age",
+                "callsign",
+                "known",
+            ];
+            let decoded: Vec<_> = m
+                .value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, v)| !SHOWN.contains(&k.as_str()) && !v.is_null())
+                .map(|(k, v)| match v.as_str() {
+                    Some(text) => format!("{k}={text}"),
+                    None => format!("{k}={v}"),
+                })
+                .collect();
+            field("decoded", decoded.join("  "));
         }
-        lines
+        fields
     }
 }
 
@@ -499,10 +673,48 @@ mod tests {
         let mut m = Model::new(Settings::default());
         m.ingest(msg(100., 11, "ffffff", "II3"));
         m.ingest(msg(101., 0, "abcdef", "II3"));
-        assert_eq!(m.aircraft.len(), 1);
+        assert!(m.aircraft.is_empty());
+        assert_eq!(m.tcas.len(), 1);
         assert_eq!(m.radars["II3"].events.len(), 1);
         assert!(m.radars["II3"].events[0].address.is_none());
         assert_eq!(m.unattributed, 1);
+    }
+    #[test]
+    fn tcas_broadcasts_name_their_sender_and_interrogations_their_target() {
+        let mut m = Model::new(Settings::default());
+        let frame = "8080000032000000394a0ba4bc00";
+        // Current layout, then the one of October 2026 recordings.
+        for value in [
+            json!({"timestamp":100.,"uf":"16","kind":"acas_b","ap":"ffffff","icao24":"394a0b","address_role":"sender","frame":frame}),
+            json!({"timestamp":101.,"uf":"16","kind":"acas_b","mid":"394a0b","icao24":"ffffff","frame":frame}),
+            json!({"timestamp":102.,"uf":"16","kind":"resolution","mid":"394a0b","icao24":"3991ea","frame":frame}),
+            json!({"timestamp":103.,"uf":"16","kind":"acas_b","ap":"e7ff6f","frame":frame}),
+        ] {
+            m.ingest(Message::parse(value).unwrap());
+        }
+        m.ingest(msg(104., 0, "3991ea", "II3"));
+        m.ingest(msg(105., 4, "3991ea", "II3"));
+        let sent = |a: &str| m.tcas[a].events.iter().filter(|e| e.sent).count();
+        assert_eq!(m.tcas.len(), 2);
+        assert_eq!((sent("394a0b"), m.tcas["394a0b"].events.len()), (2, 2));
+        assert_eq!((sent("3991ea"), m.tcas["3991ea"].events.len()), (0, 2));
+        assert_eq!(m.aircraft["3991ea"].events.len(), 1);
+    }
+    #[test]
+    fn misread_frames_are_rejected_signals_and_shares_follow_the_window() {
+        let mut m = Model::new(Settings::default());
+        assert_eq!((m.rejected_share(), m.confirmed_share()), (None, None));
+        for i in 0..3 {
+            m.ingest(msg(100. + i as f64, 4, "abcdef", "II3"));
+        }
+        m.ingest(msg(103., 5, "123456", "II3"));
+        m.ingest(msg(104., 24, "8d9697", ""));
+        m.reject(3);
+        assert_eq!((m.total, m.aircraft.len()), (4, 2));
+        assert_eq!(m.rejected_share(), Some(0.5));
+        assert_eq!(m.confirmed_share(), Some(0.75));
+        m.advance(170.);
+        assert_eq!((m.rejected_share(), m.confirmed_share()), (None, None));
     }
     #[test]
     fn silence_expires_rows_and_rates_use_capture_time() {
@@ -586,8 +798,8 @@ mod tests {
             }
             m.expire();
             (
-                m.describe(&m.aircraft["abcdef"]),
-                m.describe(&m.radars["II3"]),
+                m.describe(&m.aircraft["abcdef"], Panel::Aircraft),
+                m.describe(&m.radars["II3"], Panel::Radars),
             )
         };
         assert_eq!(simulate(0.01), simulate(3.));

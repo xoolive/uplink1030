@@ -2,16 +2,18 @@
 
 use serde_json::Value;
 
-/// Activity can retain an unidentified broadcast under its actual AP address
-/// without putting that broadcast address back into the JSON aircraft identity.
+/// The aircraft a message is about: its target, or the sender of a TCAS broadcast.
+/// A broadcast without a usable sender keeps the all-call address, no aircraft's.
 pub fn activity_address(message: &Value) -> Option<&str> {
-    message["icao24"].as_str().or_else(|| {
-        if message["uf"] == "16" && message["kind"] == "acas_b" {
-            message["ap"].as_str()
-        } else {
-            None
-        }
-    })
+    if message["uf"] == "16" && message["kind"] == "acas_b" {
+        // October 2026 recordings kept the sender apart, in `mid`.
+        return match (message["address_role"].as_str(), message["mid"].as_str()) {
+            (Some("sender"), _) => message["icao24"].as_str(),
+            (_, Some(mid)) => Some(mid),
+            _ => Some("ffffff"),
+        };
+    }
+    message["icao24"].as_str()
 }
 
 /// UI/replay access accepts both old recordings and the new observation layout.

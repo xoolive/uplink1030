@@ -359,9 +359,11 @@ async fn run() -> Result<(), SourceError> {
     let mut total_samples = 0usize;
     let mut total_decoder_samples = 0usize;
     let mut resampled_sources = 0usize;
+    let mut rejected = 0usize;
     let mut source_count = 0;
     let mut quit = false;
-    for spec in &specs {
+    let mut remaining = specs.iter();
+    while let Some(spec) = remaining.next() {
         // Separate recordings can use unrelated UTC/relative clocks. Keep JSON totals,
         // but never mix their rolling activity or scan histories.
         if source_count > 0 {
@@ -433,6 +435,7 @@ async fn run() -> Result<(), SourceError> {
             );
         }
         let live = source.is_live();
+        output.file = source.file_path().is_some();
         source::for_each_sample_chunk(&source, |mut chunk| {
             let arrival_time = system_now();
             let read_len = chunk.len();
@@ -460,6 +463,7 @@ async fn run() -> Result<(), SourceError> {
                 emit(&mut output, r, &context)?;
             }
             total_decoder_samples += stream.decoded_samples() - before;
+            output.reception(stream.rejected(), stream.noise());
             quit |= stopped.load(Ordering::Relaxed);
             if let Some(clock) = &mut context.arrivals {
                 clock.prune(samples);
@@ -483,20 +487,31 @@ async fn run() -> Result<(), SourceError> {
             total_decoder_samples += stream.decoded_samples() - before;
         }
         quit |= stopped.load(Ordering::Relaxed);
+        rejected += stream.rejected();
         total_samples += samples;
         output.flush()?;
         if quit {
             break;
         }
-        if output.is_interactive() && source_count == specs.len() {
+        if output.is_interactive() && remaining.len() == 0 {
             while !stopped.load(Ordering::Relaxed)
+                && !output.restart
                 && output.poll(spec, samples as f64 / sample_rate as f64, true)?
             {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            if output.restart {
+                output.reset_activity();
+                remaining = specs.iter();
+                source_count = 0;
+                total_samples = 0;
+                total_decoder_samples = 0;
+                resampled_sources = 0;
+                rejected = 0;
+            }
         }
     }
-    let mut summary = serde_json::json!({"sources_processed":source_count,"samples_processed":total_samples,"decoded_messages":output.decoded,"uf_counts":output.counts,"addressed_messages_are_candidates":true});
+    let mut summary = serde_json::json!({"sources_processed":source_count,"samples_processed":total_samples,"decoded_messages":output.decoded,"undecoded_signals":rejected,"uf_counts":output.counts,"addressed_messages_are_candidates":true});
     if resampled_sources > 0 {
         summary["decoder_samples_processed"] = total_decoder_samples.into();
         summary["resampled_sources"] = resampled_sources.into();

@@ -146,6 +146,17 @@ impl Stream {
         self.decoded
     }
 
+    /// Signals which looked like interrogations but made no valid frame.
+    pub fn rejected(&self) -> usize {
+        self.receiver.rejected()
+    }
+
+    /// Noise level in dB, on the scale of `rssi`.
+    pub fn noise(&self) -> Option<f64> {
+        let noise = self.receiver.noise().filter(|n| *n > 0.)?;
+        Some(20. * f64::from(noise).log10())
+    }
+
     /// Filters `chunk` in place, then the interrogations it completes.
     pub fn push(&mut self, chunk: &mut [Complex32]) -> Vec<Recovered> {
         self.channel.apply(chunk);

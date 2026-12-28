@@ -1,7 +1,7 @@
 //! Responsive presentation and keyboard state; contains no receiver/DSP logic.
 //! Colours, borders, key hints and column conventions follow jet1090's table.
 use crate::activity::{Activity, Model, Panel};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Margin, Rect},
     style::{palette::tailwind, Color, Modifier, Style},
@@ -25,6 +25,8 @@ const ACTIVE: Color = tailwind::AMBER.c400;
 const SPACING: u16 = 2;
 /// Borders, horizontal padding and the selection bar.
 const FRAME_WIDTH: u16 = 5;
+/// Borders, header and one row.
+const MIN_HEIGHT: u16 = 4;
 
 #[derive(Default)]
 pub struct Ui {
@@ -38,6 +40,10 @@ pub struct Ui {
     detail_scroll: u16,
     help: bool,
     radar_filter: Option<String>,
+    /// The panels as last drawn, from top to bottom.
+    areas: Vec<(Panel, Rect)>,
+    /// The panel being resized, and the distance from the pointer to its edge.
+    drag: Option<(Panel, i32)>,
 }
 /// Selection follows the identity of a row; nothing is selected until asked for,
 /// so that an untouched table keeps showing its top rows.
@@ -46,6 +52,20 @@ struct Selection {
     key: Option<String>,
     table: TableState,
     by_recent: bool,
+    height: Height,
+}
+/// The automatic height only grows, so that rows do not move with every arrival
+/// or expiry; a height set with the mouse replaces it for good.
+#[derive(Clone, Copy, Default)]
+struct Height {
+    grown: u16,
+    fixed: Option<u16>,
+}
+impl Height {
+    fn update(&mut self, needed: u16, limit: u16) -> u16 {
+        self.grown = self.grown.max(needed.min(limit));
+        self.fixed.unwrap_or(self.grown.min(limit))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -305,6 +325,58 @@ fn title(text: String) -> Span<'static> {
 }
 
 impl Ui {
+    /// Forget everything but the panel heights.
+    pub fn reset(&mut self) {
+        let heights = [self.radars.height, self.tcas.height];
+        *self = Self::default();
+        [self.radars.height, self.tcas.height] = heights;
+    }
+    /// Drag the border between two panels to resize the radars or TCAS; the
+    /// aircraft take the rest. The wheel moves the selection, like the arrows.
+    pub fn mouse(&mut self, event: MouseEvent) -> Option<KeyCode> {
+        let row = i32::from(event.row);
+        match event.kind {
+            MouseEventKind::ScrollUp => return Some(KeyCode::Up),
+            MouseEventKind::ScrollDown => return Some(KeyCode::Down),
+            MouseEventKind::Down(MouseButton::Left) if !self.help => {
+                self.drag = self.areas.windows(2).find_map(|pair| {
+                    let [(upper, above), (lower, below)] = pair else {
+                        return None;
+                    };
+                    let edge = i32::from(below.y);
+                    let hit = (above.x..above.right()).contains(&event.column)
+                        && (row == edge || row == edge - 1);
+                    let resized = if *upper == Panel::Radars {
+                        *upper
+                    } else {
+                        *lower
+                    };
+                    hit.then_some((resized, edge - row))
+                });
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let (panel, offset) = self.drag?;
+                let (first, last) = (self.areas.first()?.1, self.areas.last()?.1);
+                let current = self.areas.iter().find(|a| a.0 == panel)?.1.height;
+                let edge = row + offset;
+                let height = if panel == Panel::Radars {
+                    edge - i32::from(first.y)
+                } else {
+                    i32::from(last.bottom()) - edge
+                };
+                // Only the aircraft, or the panel below in small terminals, give way.
+                let neighbour = self.areas.get(1)?.1.height;
+                let limit = (current + neighbour).saturating_sub(MIN_HEIGHT);
+                let height = height.clamp(MIN_HEIGHT.into(), limit.max(MIN_HEIGHT).into()) as u16;
+                if height != current {
+                    self.selection(panel).height.fixed = Some(height);
+                }
+            }
+            MouseEventKind::Up(_) => self.drag = None,
+            _ => (),
+        }
+        None
+    }
     fn selection(&mut self, panel: Panel) -> &mut Selection {
         match panel {
             Panel::Radars => &mut self.radars,
@@ -550,28 +622,44 @@ impl Ui {
         } else {
             (Some(main), None)
         };
+        self.areas.clear();
         if let Some(tables) = tables {
-            let height = |panel, share: u16| {
-                // As tall as the rows need, within a share of the screen.
+            let focus = self.focus;
+            // As tall as the rows need, within a share of the screen and what is
+            // left by the panels above, keeping room for one more.
+            let mut height = |panel, share: u16, taken: u16| {
                 let rows = self.rows(model, panel, names).len().max(1) as u16;
-                Constraint::Length(rows.saturating_add(3).min(tables.height * share / 100))
+                let limit = (tables.height * share / 100).max(MIN_HEIGHT);
+                let height = self
+                    .selection(panel)
+                    .height
+                    .update(rows.saturating_add(3), limit);
+                height.min(tables.height.saturating_sub(taken + MIN_HEIGHT))
             };
             use Panel::{Aircraft, Radars, Tcas};
             let (panels, heights) = if tables.height >= 28 {
+                let radars = height(Radars, 20, MIN_HEIGHT);
+                let tcas = height(Tcas, 35, radars);
                 (
                     vec![Radars, Aircraft, Tcas],
-                    vec![height(Radars, 30), Constraint::Min(0), height(Tcas, 35)],
+                    vec![
+                        Constraint::Length(radars),
+                        Constraint::Min(0),
+                        Constraint::Length(tcas),
+                    ],
                 )
             } else if tables.height >= 16 {
-                let other = if self.focus == Tcas { Tcas } else { Aircraft };
+                let other = if focus == Tcas { Tcas } else { Aircraft };
+                let radars = height(Radars, 20, 0);
                 (
                     vec![Radars, other],
-                    vec![height(Radars, 45), Constraint::Min(0)],
+                    vec![Constraint::Length(radars), Constraint::Min(0)],
                 )
             } else {
-                (vec![self.focus], vec![Constraint::Min(0)])
+                (vec![focus], vec![Constraint::Min(0)])
             };
             let areas = Layout::vertical(heights).split(tables);
+            self.areas = panels.iter().copied().zip(areas.iter().copied()).collect();
             for (i, panel) in panels.iter().enumerate() {
                 let status = (i + 1 == panels.len()).then_some(status);
                 self.table(frame, areas[i], model, *panel, names, status);
@@ -880,6 +968,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("F", "only show aircraft interrogated by the selected radar"),
         ("Space", "replay: pause; +/- speed, R restart"),
         ("Esc", "close details, then filters, then quit"),
+        ("mouse", "drag a border between panels to set their height; the wheel moves the selection"),
         ("", ""),
         ("count", "messages in the trailing window, as all rates"),
         ("1090", "✓ address heard on 1090 MHz before the interrogation"),
@@ -1166,6 +1255,89 @@ mod tests {
         assert!(shown(&mut ui));
         press(&mut ui, &model, KeyCode::Tab);
         assert_eq!(ui.focus, Panel::Radars);
+    }
+    fn heights(ui: &Ui) -> Vec<u16> {
+        ui.areas.iter().map(|a| a.1.height).collect()
+    }
+    fn drag(ui: &mut Ui, model: &Model, size: (u16, u16), from: u16, to: u16) {
+        use MouseEventKind::{Down, Drag, Up};
+        for (kind, row) in [
+            (Down(MouseButton::Left), from),
+            (Drag(MouseButton::Left), to),
+            (Up(MouseButton::Left), to),
+        ] {
+            let modifiers = KeyModifiers::NONE;
+            ui.mouse(MouseEvent {
+                kind,
+                column: 10,
+                row,
+                modifiers,
+            });
+        }
+        render(ui, model, size, &no_names);
+    }
+    #[test]
+    fn automatic_heights_grow_within_their_share_and_never_shrink() {
+        let size = (120, 51);
+        let mut ui = Ui::default();
+        let mut model = Model::new(Default::default());
+        render(&mut ui, &model, size, &no_names);
+        assert_eq!(heights(&ui), [4, 42, 4]);
+        for i in 0..30 {
+            ingest(
+                &mut model,
+                100.,
+                &format!("39{i:04x}"),
+                &format!("II{}", i % 3 + 1),
+            );
+            model.ingest(Message::parse(json!({"timestamp":100.,"uf":"0","icao24":format!("4b{i:04x}"),"frame":"00000000000000"})).unwrap());
+        }
+        render(&mut ui, &model, size, &no_names);
+        // Three radars and II0, and 35 % of 50 lines.
+        let radars = model.radars.len() as u16 + 3;
+        assert_eq!(heights(&ui), [radars, 50 - radars - 17, 17]);
+        model.advance(1000.);
+        render(&mut ui, &model, size, &no_names);
+        assert!(model.tcas.is_empty());
+        assert_eq!(heights(&ui), [radars, 50 - radars - 17, 17]);
+        for i in 1..16 {
+            ingest(&mut model, 1001., "394a0b", &format!("II{i}"));
+        }
+        render(&mut ui, &model, size, &no_names);
+        assert_eq!(heights(&ui), [10, 23, 17]);
+        ui.reset();
+        render(&mut ui, &Model::new(Default::default()), size, &no_names);
+        assert_eq!(heights(&ui), [10, 23, 17]);
+    }
+    #[test]
+    fn dragged_borders_fix_one_panel_and_leave_the_other_automatic() {
+        let size = (120, 51);
+        let mut ui = Ui::default();
+        let mut model = fixture();
+        render(&mut ui, &model, size, &no_names);
+        let before = heights(&ui);
+        // A click, or a drag from elsewhere, changes nothing.
+        drag(&mut ui, &model, size, before[0], before[0]);
+        drag(&mut ui, &model, size, 20, 30);
+        assert_eq!(heights(&ui), before);
+        assert!(ui.radars.height.fixed.is_none());
+        // Either of the two adjacent border lines can be held.
+        drag(&mut ui, &model, size, before[0] - 1, before[0] + 9);
+        assert_eq!(heights(&ui)[0], before[0] + 10);
+        drag(&mut ui, &model, size, before[0] + 10, 5);
+        assert_eq!(heights(&ui)[0], 5);
+        for i in 0..15 {
+            ingest(&mut model, 120., "394a0b", &format!("II{i}"));
+            model.ingest(Message::parse(json!({"timestamp":120.,"uf":"0","icao24":format!("4b{i:04x}"),"frame":"00000000000000"})).unwrap());
+        }
+        render(&mut ui, &model, size, &no_names);
+        assert_eq!(heights(&ui), [5, 28, 17]);
+        // Up to the top: the aircraft keep one row, the radars do not move.
+        drag(&mut ui, &model, size, 33, 0);
+        assert_eq!(heights(&ui), [5, 4, 41]);
+        // A smaller terminal still shows every panel.
+        render(&mut ui, &model, (120, 30), &no_names);
+        assert_eq!(heights(&ui), [5, 4, 20]);
     }
     #[test]
     fn renders_at_every_size() {

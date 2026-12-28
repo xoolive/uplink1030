@@ -7,7 +7,7 @@ use crate::{
     tui::{Action, End, Status, Ui},
 };
 use crossterm::{
-    event::{self, Event, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -138,14 +138,14 @@ impl Output {
         };
         if interactive {
             terminal::enable_raw_mode()?;
-            if let Err(e) = execute!(io::stdout(), EnterAlternateScreen) {
+            if let Err(e) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
                 let _ = terminal::disable_raw_mode();
                 return Err(e.into());
             }
             match Terminal::new(CrosstermBackend::new(io::stdout())) {
                 Ok(screen) => result.screen = Some(screen),
                 Err(e) => {
-                    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                    let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
                     let _ = terminal::disable_raw_mode();
                     return Err(e.into());
                 }
@@ -220,7 +220,7 @@ impl Output {
     }
     pub fn reset_view(&mut self) {
         self.model = Model::new(self.model.settings.clone());
-        self.ui = Ui::default();
+        self.ui.reset();
         self.rejected = 0;
         self.noise = None;
     }
@@ -306,18 +306,21 @@ impl Output {
                 .unwrap_or_default()
         };
         while event::poll(Duration::ZERO)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Release {
-                    continue;
-                }
-                match self.ui.key(key, &self.model, &names, self.replay, restart) {
-                    Action::Quit => return Ok(false),
-                    Action::Pause => self.paused = !self.paused,
-                    Action::Faster => self.speed = (self.speed.max(0.125) * 2.).min(1024.),
-                    Action::Slower => self.speed = (self.speed / 2.).max(0.125),
-                    Action::Restart => self.restart = true,
-                    Action::None => (),
-                }
+            let key = match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => key,
+                Event::Mouse(mouse) => match self.ui.mouse(mouse) {
+                    Some(code) => code.into(),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            match self.ui.key(key, &self.model, &names, self.replay, restart) {
+                Action::Quit => return Ok(false),
+                Action::Pause => self.paused = !self.paused,
+                Action::Faster => self.speed = (self.speed.max(0.125) * 2.).min(1024.),
+                Action::Slower => self.speed = (self.speed / 2.).max(0.125),
+                Action::Restart => self.restart = true,
+                Action::None => (),
             }
         }
         if ended || self.last_draw.elapsed() >= Duration::from_millis(100) {
@@ -386,8 +389,8 @@ impl Drop for Output {
             let _ = self.flush();
         }
         if self.screen.is_some() {
+            let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
             let _ = terminal::disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
         }
     }
 }

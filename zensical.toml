@@ -16,6 +16,7 @@ nav = [
   { "Replay" = "replay.md" },
   { "Decoding and tuning" = "decoding.md" },
   { "Library" = "library.md" },
+  { "Glossary" = "glossary.md" },
   { "Contribute" = "contribute.md" },
 ]
 

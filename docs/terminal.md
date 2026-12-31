@@ -11,6 +11,8 @@ uplink1030 --interactive --output uplinks.jsonl airspy://
 
 Here, a radar with the code `II3` turns in about 4 seconds, and asks nearly every aircraft for BDS 4,0, 5,0 and 6,0 at each turn.
 
+BDS are registers of the transponder, `II3` is a radar code, and TCAS prevents collisions between aircraft: see [interrogations explained](interrogations.md) and the [glossary](glossary.md).
+
 The interface looks like jet1090's and has the same keys. It needs the standard output: do not redirect it, nor add `--verbose`.
 
 ## Panels

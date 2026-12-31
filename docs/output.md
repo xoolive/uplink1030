@@ -33,7 +33,7 @@ One JSON object per interrogation, aligned with jet1090 (`timestamp`, `frame`, `
 
 ### By uplink format
 
-Fields are absent when not applicable. See [interrogations explained](interrogations.md).
+Fields are absent when not applicable. See [interrogations explained](interrogations.md), and the [glossary](glossary.md#fields-of-the-interrogations) for the names of the fields.
 
 | UF | Fields |
 | --- | --- |

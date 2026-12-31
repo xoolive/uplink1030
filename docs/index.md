@@ -1,12 +1,14 @@
 # uplink1030
 
-**uplink1030** receives and decodes the **questions** that radars and aircraft send to transponders, on 1030 MHz.
+**uplink1030** receives and decodes the **questions** that radars and aircraft send to transponders, the devices on board which reply, on 1030 MHz.
 
-Tools such as [jet1090](https://mode-s.org/jet1090) decode what aircraft say on 1090 MHz: ADS-B, and the replies to radars. uplink1030 listens to the other half of the conversation:
+Tools such as [jet1090](https://mode-s.org/jet1090) decode what aircraft say on 1090 MHz: the positions they broadcast (ADS-B), and the replies to radars. uplink1030 listens to the other half of the conversation:
 
 - which **radar codes** are active around you, and how fast their antennas seem to turn;
-- which aircraft each of them interrogates, and which **BDS registers** it asks for, how often;
-- the **TCAS** exchanges between aircraft.
+- which aircraft each of them interrogates, and which **registers** of the transponder (BDS) it asks for, how often;
+- the exchanges between the **TCAS** of aircraft, which prevent collisions.
+
+All the acronyms are in the [glossary](glossary.md).
 
 ![uplink1030 in a terminal: a radar with code II3, the aircraft it interrogates, and TCAS exchanges](images/uplink1030.png)
 
@@ -29,7 +31,7 @@ It offers:
 ## User guide
 
 - [Installation](install.md)
-- [Interrogations explained](interrogations.md): start here if UF, II codes or BDS are new to you
+- [Interrogations explained](interrogations.md): start here if radar codes and registers are new to you
 - [TCAS](tcas.md): the exchanges between aircraft, what is sent and received
 - [Sources of data](sources.md)
 - [Terminal interface](terminal.md)
@@ -37,6 +39,7 @@ It offers:
 - [Replay](replay.md)
 - [Decoding and tuning](decoding.md)
 - [Library](library.md)
+- [Glossary](glossary.md): what the acronyms mean
 - [Contribute to the project](contribute.md)
 
 !!! warning "An RTL-SDR is not enough"

@@ -1,12 +1,14 @@
 # TCAS
 
-TCAS (ICAO calls it ACAS) lets aircraft avoid each other without the ground. It works like a small radar on board: it interrogates the transponders around it on **1030 MHz**, and measures distances from the replies on **1090 MHz**.
+**TCAS**, the *traffic alert and collision avoidance system*, lets aircraft avoid each other without the ground. The standards of ICAO, the International Civil Aviation Organization, call it **ACAS** (*airborne collision avoidance system*). It works like a small radar on board: it interrogates the transponders around it on **1030 MHz**, and measures distances from the replies on **1090 MHz**.
 
 uplink1030 hears the questions, jet1090 hears the answers.
 
+Below, **UF** is an *uplink format*, a type of question on 1030 MHz, and **DF** a *downlink format*, a type of message from a transponder on 1090 MHz. The other acronyms are explained where they appear, and in the [glossary](glossary.md).
+
 ## Who asks whom
 
-1. An aircraft hears the DF11 or DF17 that another one sends by itself, and learns its address.
+1. An aircraft hears the DF11 (its address) or DF17 (ADS-B, its position) that another one sends by itself, and learns its address.
 2. It interrogates this address with **UF0**, and gets a **DF0**: the delay gives the distance, the reply gives the altitude.
 3. It repeats this to follow the other aircraft, up to every second when it is close.
 4. When there is a risk of collision, it issues a **resolution advisory** (RA): climb, descend… If the other aircraft has TCAS too, both coordinate with **UF16** and **DF16**, so that they do not choose the same side.
@@ -36,7 +38,7 @@ So the two columns are not two sides of the same exchange:
 
 ## UF0, UF16, DF16 and BDS 3,0
 
-These four are easy to mix up:
+These four are easy to mix up. The first three are messages; **BDS 3,0** is a register, a place in the memory of the transponder where the last RA is kept ([BDS registers](interrogations.md#bds-registers)).
 
 | | UF0 | UF16 | DF16 | BDS 3,0 |
 | --- | --- | --- | --- | --- |
@@ -51,6 +53,8 @@ These four are easy to mix up:
 DF0 is the short reply to UF0: altitude, but no message field.
 
 ### UF0: follow an aircraft
+
+Three fields matter: **RL** (*reply length*: false for a DF0, true for a DF16), **AQ** (*acquisition*: true for the first contact), and the register asked, `bds`.
 
 | `rl` | `aq` | `bds` | Meaning | Reply |
 | --- | --- | --- | --- | --- |
@@ -74,11 +78,17 @@ and this is one of its replies on 1090 MHz:
 DF=16  VS=0  SL=5  RI=3  AC=altitude  MV=5831f07d465a0c (BDS 0,5)  AP: 39bda4
 ```
 
-`RI=3` means that `39bda4` has a TCAS able to give vertical advisories; `SL` is its sensitivity level.
+In the interrogation, **DS** (*data selector*) is the register asked, and **AP** (*address/parity*) the address of the aircraft mixed with the parity. In the reply:
+
+- **VS**, *vertical status*: 0 in flight, 1 on the ground;
+- **SL**, *sensitivity level* of the TCAS, from 1 to 7: how early it reacts;
+- **RI**, *reply information*: 3 means that `39bda4` has a TCAS which can give vertical RAs;
+- **AC**, *altitude code*;
+- **MV**, the *message*: here, the register asked.
 
 ### UF16: three messages
 
-The first byte of the message field (MU) tells them apart:
+The first byte of the message field, **MU**, tells them apart:
 
 | MU starts with | `kind` | Addressed to | Content |
 | --- | --- | --- | --- |
@@ -101,7 +111,7 @@ uplink1030 gives the `kind` and the address of the sender (`icao24` for a broadc
 
 ### DF16: not only for RAs
 
-The message field of a DF16 (MV) depends on the question:
+The message field of a DF16, **MV**, depends on the question:
 
 - after a **UF0** with `rl` true: the register asked, nearly always BDS 0,5;
 - after a **UF16** for coordination: it starts with `30`, and tells the RA of the aircraft which replies.
@@ -112,8 +122,8 @@ A DF16 is therefore not a sign of an RA. In our recording of the screenshot, all
 
 UF16 and DF16 are between aircraft. For controllers, the transponder keeps the RA in register BDS 3,0: which RA, whether it is over, and the aircraft which caused it.
 
-- The transponder signals that a report is ready in its replies to radars (field `DR`).
-- A radar asks for it with UF4 or UF5 and `RR = 19`. uplink1030 shows it as `30` in `other bds`.
+- The transponder signals that a report is ready in its replies to radars (field **DR**, *downlink request*).
+- A radar asks for it with UF4 or UF5 and `RR = 19` (*reply request*). uplink1030 shows it as `30` in `other bds`.
 - The aircraft replies with a DF20 or DF21 which contains BDS 3,0.
 
 A coordination DF16 also starts with `30`, and gives the same description of the RA, but not the other aircraft. The difference is who asked: another aircraft, or a radar.

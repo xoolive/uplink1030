@@ -1,10 +1,12 @@
 # Interrogations explained
 
-A secondary radar does not see aircraft: it asks them questions on **1030 MHz** (the *uplink*), and their transponders answer on **1090 MHz** (the *downlink*). Aircraft equipped with [TCAS](tcas.md) also interrogate each other.
+A secondary radar does not see aircraft: it asks them questions on **1030 MHz** (the *uplink*), and their transponders answer on **1090 MHz** (the *downlink*). Aircraft equipped with [TCAS](tcas.md), the system which prevents collisions, also interrogate each other.
 
 An interrogation names the aircraft it is **for**, but not who sent it. At best, it has the code of a radar.
 
 ## Uplink formats
+
+The type of an interrogation is its **uplink format** (UF), and the type of a reply its **downlink format** (DF). Each has a number:
 
 | UF | Bits | Sent by | Purpose | Reply |
 | ---: | ---: | --- | --- | --- |
@@ -21,8 +23,8 @@ An interrogation names the aircraft it is **for**, but not who sent it. At best,
 
 A radar gives its **interrogator code**, so that aircraft can tell radars apart:
 
-- **II codes**, from `II0` to `II15`;
-- **SI codes**, from `SI1` to `SI63`, added when II codes ran short.
+- **II codes** (interrogator identifier), from `II0` to `II15`;
+- **SI codes** (surveillance identifier), from `SI1` to `SI63`, added when II codes ran short.
 
 A code is **not** the name of a radar: codes are allocated so that neighbours differ, and are used again further away.
 
@@ -47,7 +49,7 @@ Once a radar tracks an aircraft, it may set a **lockout**: the aircraft stops an
 
 ## BDS registers
 
-Transponders keep data in registers, which radars read with UF4, UF5, UF20 and UF21:
+Transponders keep data in registers, numbered by their **BDS** code (Comm-B data selector: Comm-B are the messages from the aircraft), which radars read with UF4, UF5, UF20 and UF21:
 
 | Register | Content |
 | --- | --- |
@@ -78,17 +80,17 @@ Both have the same layout:
 
 | Field | Bits | Meaning |
 | --- | ---: | --- |
-| UF | 5 | uplink format |
-| PC | 3 | protocol: additional commands to the transponder, 0 for none |
-| RR | 5 | reply request: a short reply, or a register |
-| DI | 3 | how to read SD |
-| SD | 16 | radar code, lockout, communication controls, second half of the register number |
-| AP | 24 | parity combined with the address of the aircraft |
+| UF | 5 | *uplink format* |
+| PC | 3 | *protocol*: additional commands to the transponder, 0 for none |
+| RR | 5 | *reply request*: a short reply, or a register |
+| DI | 3 | *designator identification*: how to read SD |
+| SD | 16 | *special designator*: radar code, lockout, communication controls, second half of the register number |
+| AP | 24 | *address/parity*: parity combined with the address of the aircraft |
 
 UF only chooses the **header** of the reply: altitude for UF4, squawk for UF5. The register comes from RR and SD:
 
 - RR below 16: a short reply, DF4 or DF5, without register;
-- RR from 16: a long reply, DF20 or DF21, with a register. Its first digit is `RR - 16`; the second is `RRS`, given in SD when DI is 3 or 7, and 0 otherwise.
+- RR from 16: a long reply, DF20 or DF21, with a register. Its first digit is `RR - 16`; the second is `RRS` (reply request subfield), given in SD when DI is 3 or 7, and 0 otherwise.
 
 | RR | Register, when RRS is 0 |
 | ---: | --- |
@@ -121,12 +123,12 @@ With DI = 1, SD reads as follows:
 
 | Field | Value here | Meaning |
 | --- | ---: | --- |
-| IIS | 3 | radar code, `II3` |
-| MBS | 0 | no action on Comm-B messages |
-| MES | 0 | no action on extended length messages |
-| LOS | 1 | lockout: do not answer the all-calls of `II3` any more |
-| RSS | 0 | no reservation status asked |
-| TMS | 0 | no tactical message |
+| IIS | 3 | *interrogator identifier*: radar code, `II3` |
+| MBS | 0 | *multisite Comm-B*: no action on Comm-B messages |
+| MES | 0 | *multisite extended length message*: no action on extended length messages |
+| LOS | 1 | *lockout*: do not answer the all-calls of `II3` any more |
+| RSS | 0 | *reservation status*: not asked |
+| TMS | 0 | *tactical message*: none |
 
 ## The signal
 

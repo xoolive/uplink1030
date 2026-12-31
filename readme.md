@@ -6,7 +6,7 @@
 
 **uplink1030** receives and decodes Mode S **interrogations** on 1030 MHz: the questions that radars and aircraft send to transponders. It is the other half of the conversation decoded by [jet1090](https://github.com/xoolive/jet1090/) on 1090 MHz.
 
-It shows which radar codes are active around you, which aircraft they interrogate, which BDS registers they ask for and how often, and the TCAS exchanges between aircraft.
+It shows which radar codes are active around you, which aircraft they interrogate, which registers of the transponders (BDS) they ask for and how often, and the exchanges between aircraft made by TCAS, the system which prevents collisions.
 
 A complete documentation is in [docs](docs/index.md).
 
@@ -66,7 +66,9 @@ With `--redis-url`, events are published on Redis, and annotated with the callsi
 - [Sources of data](docs/sources.md): receivers, their options, recordings
 - [Terminal interface](docs/terminal.md): panels, columns, keys
 - [Output](docs/output.md): JSON format, 1090 MHz evidence, Redis
+- [TCAS](docs/tcas.md): exchanges between aircraft
 - [Decoding and tuning](docs/decoding.md)
+- [Glossary](docs/glossary.md): what the acronyms mean
 
 ## License
 

@@ -9,6 +9,7 @@ nav = [
   { "Home" = "index.md" },
   { "Installation" = "install.md" },
   { "Interrogations explained" = "interrogations.md" },
+  { "TCAS" = "tcas.md" },
   { "Sources of data" = "sources.md" },
   { "Terminal interface" = "terminal.md" },
   { "Output" = "output.md" },

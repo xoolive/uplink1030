@@ -1,6 +1,6 @@
 # Interrogations explained
 
-A secondary radar does not see aircraft: it asks them questions on **1030 MHz** (the *uplink*), and their transponders answer on **1090 MHz** (the *downlink*). Aircraft equipped with TCAS also interrogate each other.
+A secondary radar does not see aircraft: it asks them questions on **1030 MHz** (the *uplink*), and their transponders answer on **1090 MHz** (the *downlink*). Aircraft equipped with [TCAS](tcas.md) also interrogate each other.
 
 An interrogation names the aircraft it is **for**, but not who sent it. At best, it has the code of a radar.
 
@@ -8,7 +8,7 @@ An interrogation names the aircraft it is **for**, but not who sent it. At best,
 
 | UF | Bits | Sent by | Purpose | Reply |
 | ---: | ---: | --- | --- | --- |
-| 0 | 56 | aircraft | TCAS: short air-air surveillance | DF0, or DF16 when `rl` is true |
+| 0 | 56 | aircraft | [TCAS](tcas.md): follow another aircraft | DF0, or DF16 when `rl` is true |
 | 4 | 56 | radar | altitude, with or without a register | DF4 or DF20 |
 | 5 | 56 | radar | squawk, with or without a register | DF5 or DF21 |
 | 11 | 56 | radar | all-call: who is there? | DF11 |
@@ -24,7 +24,24 @@ A radar gives its **interrogator code**, so that aircraft can tell radars apart:
 - **II codes**, from `II0` to `II15`;
 - **SI codes**, from `SI1` to `SI63`, added when II codes ran short.
 
-A code is **not** the name of a radar: codes are allocated so that neighbours differ, and are used again further away. `II0` is shared by many radars.
+A code is **not** the name of a radar: codes are allocated so that neighbours differ, and are used again further away.
+
+### `II0` is not a radar
+
+`II0` means "no code of my own". It is what the standard asks of an interrogator which was not allocated a code. So the `II0` row mixes everything which has none:
+
+- several radars and other ground systems at the same time, for example multilateration systems, which have no rotating antenna;
+- radars which have a code, but use `II0` for a short time to find aircraft they missed.
+
+Therefore, do not read the `II0` row as one radar: its `count` and `acft` are totals, and it seldom has a `scan` or regular intervals between registers. An aircraft with `II0` in its `radars` column is interrogated by at least one of these systems, we cannot tell which.
+
+An aircraft cannot tell them apart either: a lockout on `II0` would hide it from all of them, so that it is only allowed for a short time.
+
+TCAS is not in this row: its interrogations have no radar code at all, not even 0. See [TCAS](tcas.md).
+
+!!! note "On 1090 MHz"
+
+    Aircraft also send DF11 by themselves, without being asked, and these have the code 0 too. A DF11 with `II0` is not a sign of a radar.
 
 Once a radar tracks an aircraft, it may set a **lockout**: the aircraft stops answering its all-calls, and only answers the interrogations addressed to it.
 
@@ -37,6 +54,7 @@ Transponders keep data in registers, which radars read with UF4, UF5, UF20 and U
 | BDS 1,0 | data link capability |
 | BDS 1,7 | which registers the aircraft has |
 | BDS 2,0 | callsign |
+| BDS 3,0 | [TCAS](tcas.md#bds-30-report-to-the-ground) resolution advisory |
 | BDS 4,0 | selected altitude, barometric setting |
 | BDS 5,0 | roll, track, ground speed, true airspeed |
 | BDS 6,0 | heading, indicated airspeed, Mach, vertical rate |
@@ -76,6 +94,7 @@ UF only chooses the **header** of the reply: altitude for UF4, squawk for UF5. T
 | ---: | --- |
 | 17 | BDS 1,0 |
 | 18 | BDS 2,0 |
+| 19 | BDS 3,0 |
 | 20 | BDS 4,0 |
 | 21 | BDS 5,0 |
 | 22 | BDS 6,0 |

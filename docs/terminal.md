@@ -15,9 +15,9 @@ The interface looks like jet1090's and has the same keys. It needs the standard 
 
 ## Panels
 
-- **Radars**: the interrogator codes heard, `II0` always first.
+- **Radars**: the interrogator codes heard. `II0` is always first, because [it is not a radar](interrogations.md#ii0-is-not-a-radar) but all those without a code.
 - **Aircraft interrogated by radars**.
-- **TCAS**: air-to-air exchanges. An interrogation only names its target, so what an aircraft **received** came from unnamed ones; broadcasts are the exception, they name their sender (**sent**).
+- **TCAS**: interrogations between aircraft: broadcasts **sent** by the aircraft of the row, and interrogations it **received** from others, which are not named. See [Sent and received](tcas.md#sent-and-received).
 
 The same aircraft can be in the last two. An address decoded once and never heard on 1090 MHz is dimmed.
 
@@ -36,13 +36,15 @@ Terminals under 30 lines show radars and one of the two aircraft panels, smaller
 | `bds10`, `bds17`… | how often a register is asked for (below) |
 | `sites?` | possible radars, with a [catalogue](#catalogue-of-radars) |
 | `callsign`, `1090` | what [jet1090 heard](output.md#1090-mhz-evidence) |
+| `sent` | TCAS broadcasts [from this aircraft](tcas.md#sent-and-received) |
+| `received` | TCAS interrogations addressed to this aircraft, not replies |
 | `rssi` | level of the messages, dB |
 
 Under a register, `5.0s` means that it is asked to the same aircraft by the same code every 5 s, and `×7` that it was asked 7 times lately, without a regular interval.
 
 ??? info "How the interval is found"
 
-    It is the most common interval, between 2 and 20 s, of the last five minutes. It is given from 10 matching intervals for a radar and 3 for an aircraft, and when at least half of the intervals agree. This is seldom the case for `II0`, which many radars share.
+    It is the most common interval, between 2 and 20 s, of the last five minutes. It is given from 10 matching intervals for a radar and 3 for an aircraft, and when at least half of the intervals agree. This is seldom the case for `II0`, which [many systems share](interrogations.md#ii0-is-not-a-radar).
 
 BDS 1,0, 1,7, 2,0, 4,0, 5,0 and 6,0 have a column from 120 columns, only the last three from 100. `other bds` lists the others from 140.
 

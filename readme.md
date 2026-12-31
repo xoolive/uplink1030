@@ -41,7 +41,7 @@ uplink1030 --interactive --output uplinks.jsonl airspy://
 uplink1030 --replay uplinks.jsonl --interactive --speed 10
 ```
 
-Each interrogation is a JSON object, close to those of jet1090. Here, a radar with code II0 asks `342352` for its altitude and its callsign (BDS 2,0):
+Each interrogation is a JSON object, close to those of jet1090. Here, a radar without a code of its own (`II0`) asks `342352` for its altitude and its callsign (BDS 2,0):
 
 ```json
 {"timestamp":1793385257.0596,"frame":"20970000b1c8a9","uf":"4","pc":0,"rr":18,"di":7,"rrs":0,"los":false,"ovc":false,"tms":0,"interrogator":"II0","bds":"20","icao24":"342352","metadata":[{"rssi":-30.48,"confidence":0.953}]}

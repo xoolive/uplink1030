@@ -2,6 +2,7 @@
 use crate::{
     activity::{Message, Model, Settings},
     downlink::Downlink,
+    reception::{Link, Quality},
     redis::Publisher,
     source::SourceError,
     tui::{Action, End, Status, Ui},
@@ -96,6 +97,9 @@ pub struct Output {
     pub decoded: usize,
     rejected: usize,
     noise: Option<f64>,
+    /// The connection to a device; None for other sources.
+    pub link: Option<Link>,
+    pub quality: Option<Quality>,
 }
 impl Output {
     pub fn new(
@@ -135,6 +139,8 @@ impl Output {
             decoded: 0,
             rejected: 0,
             noise: None,
+            link: None,
+            quality: None,
         };
         if interactive {
             terminal::enable_raw_mode()?;
@@ -246,9 +252,21 @@ impl Output {
         self.rejected = rejected;
         self.noise = noise;
     }
+    /// A new receiver counts and measures from the start.
+    pub fn receiver(&mut self, quality: Quality) {
+        self.rejected = 0;
+        self.noise = None;
+        self.quality = Some(quality);
+    }
     pub fn message(&mut self, mut value: Value) -> Result<(), SourceError> {
         if let (Some(downlink), Value::Object(event)) = (&mut self.downlink, &mut value) {
             downlink.annotate(event);
+        }
+        if let (Some(quality), Some(rssi)) = (
+            &mut self.quality,
+            crate::schema::observation(&value, "rssi").as_f64(),
+        ) {
+            quality.level(rssi);
         }
         let parsed = if self.track_activity {
             Some(
@@ -329,6 +347,8 @@ impl Output {
                 "redis wait"
             } else if ended {
                 "ended"
+            } else if let Some(link) = &self.link {
+                link.name()
             } else if self.replay && self.paused {
                 "paused"
             } else if self.replay {
@@ -338,10 +358,14 @@ impl Output {
             } else {
                 "receiving"
             };
-            let filename = std::path::Path::new(source)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(source);
+            let filename = if self.link.is_some() {
+                source.split('?').next().unwrap_or(source)
+            } else {
+                std::path::Path::new(source)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(source)
+            };
             let status = Status {
                 mode,
                 seconds,
@@ -349,6 +373,8 @@ impl Output {
                 noise: self.noise,
                 downlink: self.downlink.as_ref().map(|d| d.summary(self.model.now)),
                 source: filename,
+                link: self.link.as_ref(),
+                report: self.quality.as_ref().and_then(Quality::report),
                 end: ended.then_some(End {
                     file: self.file || self.replay,
                     restart,

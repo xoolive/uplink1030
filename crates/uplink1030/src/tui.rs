@@ -1,6 +1,7 @@
 //! Responsive presentation and keyboard state; contains no receiver/DSP logic.
 //! Colours, borders, key hints and column conventions follow jet1090's table.
 use crate::activity::{Activity, Model, Panel};
+use crate::reception::{Link, Report, State};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Margin, Rect},
@@ -25,6 +26,8 @@ const ACTIVE: Color = tailwind::AMBER.c400;
 const SPACING: u16 = 2;
 /// Borders, horizontal padding and the selection bar.
 const FRAME_WIDTH: u16 = 5;
+/// Borders and four lines.
+const SOURCE_HEIGHT: u16 = 6;
 /// Borders, header and one row.
 const MIN_HEIGHT: u16 = 4;
 
@@ -39,6 +42,8 @@ pub struct Ui {
     details: bool,
     detail_scroll: u16,
     help: bool,
+    /// The source and its reception, above the tables.
+    source: bool,
     radar_filter: Option<String>,
     /// The panels as last drawn, from top to bottom.
     areas: Vec<(Panel, Rect)>,
@@ -85,6 +90,8 @@ pub struct Status<'a> {
     pub noise: Option<f64>,
     pub downlink: Option<String>,
     pub source: &'a str,
+    pub link: Option<&'a Link>,
+    pub report: Option<Report>,
     pub end: Option<End>,
 }
 /// Nothing more will come from the source.
@@ -558,6 +565,7 @@ impl Ui {
                     self.select_or_first(model, self.focus, names);
                 }
             }
+            KeyCode::Char('i') => self.source = !self.source,
             KeyCode::Char('/') => self.editing = true,
             KeyCode::Char('s') => {
                 let selection = self.selection(focus);
@@ -627,6 +635,15 @@ impl Ui {
         frame.render_widget(Block::new().style(Style::new().bg(BACKGROUND)), area);
         let [main, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        let main = if self.source {
+            let height = SOURCE_HEIGHT.min(main.height / 2);
+            let [source, rest] =
+                Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(main);
+            render_source(frame, source, status);
+            rest
+        } else {
+            main
+        };
         let (tables, detail) = if self.details && area.width >= 140 && area.height >= 18 {
             let [left, right] =
                 Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
@@ -725,6 +742,8 @@ impl Ui {
             format!("Search (Esc to cancel, Enter to lock): {}", self.query)
         } else if area.width >= 160 && replay {
             "(Esc/Q) quit | (↑/K) up | (↓/J) down | (⤒/G) top | (Tab) panel | (Enter) details | (/) search | (S) sort | (F) link | (Space) pause | (+/-) speed | (?) help".into()
+        } else if area.width >= 140 {
+            "(Esc/Q) quit | (↑/K) up | (↓/J) down | (⤒/G) top | (Tab) panel | (Enter) details | (/) search | (S) sort | (F) link | (I) source | (?) help".into()
         } else if area.width >= 124 {
             "(Esc/Q) quit | (↑/K) up | (↓/J) down | (⤒/G) top | (Tab) panel | (Enter) details | (/) search | (S) sort | (F) link | (?) help".into()
         } else {
@@ -934,7 +953,7 @@ impl Ui {
 fn status_line(status: &Status, model: &Model, width: usize) -> Line<'static> {
     let color = match status.mode {
         "receiving" => tailwind::GREEN.c400,
-        "paused" => tailwind::YELLOW.c400,
+        "paused" | "reconnecting" => tailwind::YELLOW.c400,
         "redis wait" => tailwind::RED.c400,
         "ended" => ACTIVE,
         _ => ACCENT,
@@ -944,6 +963,19 @@ fn status_line(status: &Status, model: &Model, width: usize) -> Line<'static> {
         _ => format!(" ● {}", status.mode),
     };
     let mut parts = vec![elapsed(status.seconds), format!("{} msgs", model.total)];
+    if let Some(link) = status.link.filter(|l| l.state == State::Reconnecting) {
+        parts.insert(0, retry(link));
+        parts.extend(link.failure.as_ref().map(|f| truncate(&f.message, 60)));
+    }
+    if let Some(report) = &status.report {
+        // Only what calls for a remedy; the rest is in the source panel.
+        if let Some((_, recent)) = report.lost.filter(|l| l.1 >= LOSS) {
+            parts.push(format!("{:.1}% lost", 100. * recent));
+        }
+        if report.clipped >= CLIPPING {
+            parts.push(format!("{:.1}% saturated", 100. * report.clipped));
+        }
+    }
     if model.now - model.start.unwrap_or(model.now) < model.settings.window {
         parts.push("warming up".into());
     }
@@ -976,6 +1008,92 @@ fn status_line(status: &Status, model: &Model, width: usize) -> Line<'static> {
     ])
 }
 
+/// Shares of samples lost, and saturated, worth a warning.
+const LOSS: f64 = 0.001;
+const CLIPPING: f64 = 0.001;
+
+fn retry(link: &Link) -> String {
+    let wait = link.retry_at.map_or(0., |at| {
+        at.saturating_duration_since(std::time::Instant::now())
+            .as_secs_f64()
+    });
+    format!("retry in {wait:.0} s")
+}
+
+fn render_source(frame: &mut Frame, area: Rect, status: &Status) {
+    let line = |label: &str, text: String, warn: bool| {
+        Line::from(vec![
+            Span::styled(format!("{label:<10}"), Style::new().fg(ACCENT)),
+            Span::styled(text, Style::new().fg(if warn { ACTIVE } else { TEXT })),
+        ])
+    };
+    let mut state = status.mode.to_owned();
+    let mut error = "none".to_owned();
+    if let Some(link) = status.link {
+        if status.end.is_none() {
+            state.push_str(&format!(
+                " for {}",
+                elapsed(link.since.elapsed().as_secs_f64())
+            ));
+        }
+        if link.state == State::Reconnecting {
+            state.push_str(&format!(", {}", retry(link)));
+        }
+        if link.losses > 0 {
+            state.push_str(&format!(" · lost {}×", link.losses));
+        }
+        if let Some(last) = &link.failure {
+            error = format!("{} {}", last.time, last.message);
+            if last.count > 1 {
+                error.push_str(&format!(" (×{})", last.count));
+            }
+        }
+    }
+    let (mut levels, mut flow) = (vec![], vec![]);
+    let (mut saturated, mut late) = (false, false);
+    if let Some(noise) = status.noise {
+        levels.push(format!("noise {noise:.1} dB"));
+    }
+    if let Some(report) = &status.report {
+        if let Some([low, median, high]) = report.levels {
+            levels.push(format!("messages {median:.1} dB ({low:.1} to {high:.1})"));
+            if let Some(noise) = status.noise {
+                levels.push(format!("{:.1} dB above noise", median - noise));
+            }
+        }
+        saturated = report.clipped >= CLIPPING;
+        levels.push(format!("{:.2}% saturated", 100. * report.clipped));
+        flow.push(format!("{} MS/s", report.sample_rate / 1e6));
+        flow.push(format!("load {:.0}%", 100. * report.load));
+        late = report.load >= 0.9;
+        if let Some((total, recent)) = report.lost {
+            late |= recent >= LOSS;
+            flow.push(format!(
+                "{total:.1} s lost since connected, {:.1}% lately",
+                100. * recent
+            ));
+        }
+    }
+    let join = |parts: Vec<String>| {
+        if parts.is_empty() {
+            "not measured".into()
+        } else {
+            parts.join(" · ")
+        }
+    };
+    let reconnecting = status.link.is_some_and(|l| l.state == State::Reconnecting);
+    frame.render_widget(
+        Paragraph::new(vec![
+            line("state", state, reconnecting),
+            line("error", error, reconnecting),
+            line("levels", join(levels), saturated),
+            line("samples", join(flow), late),
+        ])
+        .block(block(false).title(title(format!(" {} (I) hide ", status.source)))),
+        area,
+    );
+}
+
 fn render_help(frame: &mut Frame, area: Rect) {
     const HELP: &[(&str, &str)] = &[
         ("Tab", "next panel: radars, aircraft they interrogate, TCAS"),
@@ -985,6 +1103,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("/", "search address, callsign, code or site"),
         ("S", "sort the panel by count (TCAS: sent) or by last message"),
         ("F", "only show aircraft interrogated by the selected radar"),
+        ("I", "the source: connection, last error, signal levels, lost samples"),
         ("Space", "replay: pause; +/- speed, R restart"),
         ("Esc", "close details, then filters, then quit"),
         ("mouse", "drag a border between panels to set their height; the wheel moves the selection"),
@@ -999,6 +1118,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("received", "interrogated by the TCAS of another, unnamed aircraft"),
         ("undecoded", "signals modulated like interrogations but with no valid frame: collisions, saturation, other modulations"),
         ("confirmed", "messages whose address was heard on 1090 or came again"),
+        ("saturated", "share of samples at full scale: lower the gain"),
+        ("load", "computing time over signal time, last 10 s; near 100%, samples get lost"),
         ("dimmed", "address decoded once, never heard on 1090"),
     ];
     const LABEL: usize = 11;
@@ -1046,6 +1167,8 @@ mod tests {
             noise: Some(-61.7),
             downlink: Some("1090 1 aircraft".into()),
             source: "recording.jsonl",
+            link: None,
+            report: None,
             end: None,
         }
     }
@@ -1087,6 +1210,54 @@ mod tests {
             ingest(&mut m, 100. + i as f64 * 0.1, &format!("{i:06x}"), "II3");
         }
         m
+    }
+    #[test]
+    fn the_source_panel_tells_what_the_device_does() {
+        let (model, mut ui) = (fixture(), Ui::default());
+        press(&mut ui, &model, KeyCode::Char('i'));
+        let mut link = Link::new();
+        let mut draw = |link: &Link, clipped, lost| -> String {
+            let status = Status {
+                link: Some(link),
+                source: "airspy://0",
+                report: Some(Report {
+                    sample_rate: 10e6,
+                    levels: Some([-38., -30., -12.]),
+                    clipped,
+                    load: 0.39,
+                    lost: Some(lost),
+                }),
+                ..status(link.name())
+            };
+            let mut t = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            t.draw(|f| ui.draw(f, &model, &status, &no_names, &no_hints))
+                .unwrap();
+            let buffer = t.backend().buffer();
+            buffer.content().iter().map(|c| c.symbol()).collect()
+        };
+        link.received();
+        let text = draw(&link, 0., (0.1, 0.));
+        for part in [
+            "airspy://0 (I) hide",
+            "receiving for 00:00:00",
+            "noise -61.7 dB · messages -30.0 dB (-38.0 to -12.0) · 31.7 dB above noise · 0.00% saturated",
+            "10 MS/s · load 39% · 0.1 s lost since connected, 0.0% lately",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+        assert!(!text.contains("0.0% lost"), "no warning without a loss");
+        link.failed("device unplugged".into());
+        let text = draw(&link, 0.02, (3., 0.05));
+        for part in [
+            "● reconnecting · retry in 1 s",
+            "lost 1×",
+            "device unplugged",
+            "5.0% lost · 2.0% saturated",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+        press(&mut ui, &model, KeyCode::Char('I'));
+        assert!(!ui.source);
     }
     #[test]
     fn panels_default_to_count_and_sort_independently() {

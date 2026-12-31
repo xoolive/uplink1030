@@ -11,6 +11,10 @@ const CHUNK_SAMPLES: usize = 65_536;
 const DEFAULT_RATE: u32 = 20_000_000;
 const UPLINK_HZ: u32 = 1_030_000_000;
 
+/// A connected device which sends nothing for this long is lost.
+#[cfg(any(feature = "hackrf", feature = "soapy", feature = "airspy"))]
+const STALL: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub type SourceError = Box<dyn std::error::Error>;
 
 #[derive(Debug)]
@@ -20,6 +24,8 @@ enum Input {
     Tcp(String, u16),
     #[cfg(any(feature = "hackrf", feature = "soapy", feature = "airspy"))]
     Device(desperado::DeviceConfig),
+    #[cfg(feature = "simulate")]
+    Simulated(Box<simulate::Device>),
 }
 
 #[derive(Debug)]
@@ -59,24 +65,29 @@ impl FromStr for Source {
         if scheme == "rtlsdr" {
             return Err("RTL-SDR is not supported: uplink reception requires an actual IQ sample rate of at least 8 MS/s, beyond RTL-SDR sample rates".into());
         }
+        #[cfg(feature = "simulate")]
+        if scheme == "simulate" {
+            let (device, rate, freq) = simulate::Device::parse(spec)?;
+            source.sample_rate = rate;
+            source.center_frequency = freq;
+            source.input = Input::Simulated(Box::new(device));
+            return Ok(source);
+        }
         if !matches!(scheme, "file" | "stdin" | "tcp") {
             #[cfg(any(feature = "hackrf", feature = "soapy", feature = "airspy"))]
             {
-                let query = spec.split_once('?').map_or("", |(_, q)| q);
-                for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-                    match key.as_ref() {
-                        "rate" | "sample_rate" => source.sample_rate = parse_rate(&value)?,
-                        "freq" | "frequency" => source.center_frequency = parse_rate(&value)?,
-                        _ => {}
-                    }
-                }
+                let options = device::Options::parse(scheme, spec)?;
+                source.sample_rate = options.sample_rate;
+                source.center_frequency = options.center_frequency;
                 let normalized = format!(
                     "{spec}{}freq={}&rate={}",
                     if spec.contains('?') { "&" } else { "?" },
                     source.center_frequency,
                     source.sample_rate
                 );
-                source.input = Input::Device(normalized.parse()?);
+                let mut config = normalized.parse()?;
+                options.apply(&mut config);
+                source.input = Input::Device(config);
                 return Ok(source);
             }
             #[cfg(not(any(feature = "hackrf", feature = "soapy", feature = "airspy")))]
@@ -158,6 +169,45 @@ impl Source {
 
     pub fn is_live(&self) -> bool {
         !matches!(self.input, Input::File(_))
+    }
+    /// An SDR: it has no end, so that a lost stream is opened again.
+    pub fn is_device(&self) -> bool {
+        match &self.input {
+            #[cfg(any(feature = "hackrf", feature = "soapy", feature = "airspy"))]
+            Input::Device(_) => true,
+            #[cfg(feature = "simulate")]
+            Input::Simulated(_) => true,
+            _ => false,
+        }
+    }
+    #[cfg(feature = "airspy")]
+    fn is_airspy(&self) -> bool {
+        matches!(
+            self.input,
+            Input::Device(desperado::DeviceConfig::Airspy(_))
+        )
+    }
+    #[cfg(not(feature = "airspy"))]
+    fn is_airspy(&self) -> bool {
+        false
+    }
+    /// The amplitude floor of P6 suits the HackRF and recordings; the levels of an
+    /// Airspy are lower, the detection only relies on its noise.
+    pub fn p6_min_amplitude(&self) -> f32 {
+        if self.is_airspy() {
+            0.
+        } else {
+            0.025
+        }
+    }
+    /// The I or Q amplitude from which the converter saturates. The Airspy samples a
+    /// real signal, then halved by its conversion to I/Q.
+    pub fn full_scale(&self) -> f32 {
+        if self.is_airspy() {
+            0.49
+        } else {
+            0.98
+        }
     }
     pub fn file_path(&self) -> Option<&str> {
         if let Input::File(p) = &self.input {
@@ -323,22 +373,47 @@ pub async fn for_each_sample_chunk(
         #[cfg(any(feature = "hackrf", feature = "soapy", feature = "airspy"))]
         Input::Device(config) => {
             let mut stream = desperado::IqAsyncSource::from_device_config(config).await?;
+            let mut last = std::time::Instant::now();
             let run_result: Result<(), SourceError> = async {
                 loop {
                     tokio::select! {
-                        chunk=stream.next()=>match chunk {Some(chunk)=>if !callback(chunk?)? {break;},None=>break},
-                        _=tokio::time::sleep(std::time::Duration::from_millis(50))=>if !callback(vec![])? {break;},
+                        chunk = stream.next() => match chunk {
+                            Some(chunk) => {
+                                if !callback(chunk?)? {
+                                    return Ok(());
+                                }
+                                last = std::time::Instant::now();
+                            }
+                            None => return Err("the device stopped sending samples".into()),
+                        },
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                            if !callback(vec![])? {
+                                return Ok(());
+                            }
+                            if last.elapsed() > STALL {
+                                return Err(format!("no samples for {} s", STALL.as_secs()).into());
+                            }
+                        }
                     }
                 }
-                Ok(())
-            }.await;
+            }
+            .await;
             let stop_result = stream.stop().await;
             run_result?;
             stop_result?;
             Ok(())
         }
+        #[cfg(feature = "simulate")]
+        Input::Simulated(device) => device.run(source, &mut callback).await,
     }
 }
+
+#[cfg(any(feature = "hackrf", feature = "soapy", feature = "airspy"))]
+#[path = "device.rs"]
+mod device;
+#[cfg(feature = "simulate")]
+#[path = "simulate.rs"]
+mod simulate;
 
 #[cfg(test)]
 mod tests {
@@ -360,6 +435,8 @@ mod tests {
     fn airspy_overrides_reconfigure_hardware() {
         let mut s: Source = "airspy://0?freq=1030M&rate=10M".parse().unwrap();
         assert_eq!(s.sample_rate, 10_000_000);
+        assert_eq!((s.p6_min_amplitude(), s.full_scale()), (0., 0.49));
+        assert!(s.is_device());
         s.configure(Some(8_000_000), Some(1_032_000_000), None);
         match s.input {
             Input::Device(desperado::DeviceConfig::Airspy(c)) => {

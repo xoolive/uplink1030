@@ -48,7 +48,7 @@ Under a register, `5.0s` means that it is asked to the same aircraft by the same
 
     It is the most common interval, between 2 and 20 s, of the last five minutes. It is given from 10 matching intervals for a radar and 3 for an aircraft, and when at least half of the intervals agree. This is seldom the case for `II0`, which [many systems share](interrogations.md#ii0-is-not-a-radar).
 
-BDS 1,0, 1,7, 2,0, 4,0, 5,0 and 6,0 have a column from 120 columns, only the last three from 100. `other bds` lists the others from 140.
+BDS 1,0, 1,7, 2,0, 4,0, 5,0 and 6,0 have a column from 120 columns, only the last three from 100. `other bds` lists [all the others](registers.md) from 140.
 
 ### Bottom border
 

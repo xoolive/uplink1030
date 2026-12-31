@@ -49,7 +49,7 @@ Once a radar tracks an aircraft, it may set a **lockout**: the aircraft stops an
 
 ## BDS registers
 
-Transponders keep data in registers, numbered by their **BDS** code (Comm-B data selector: Comm-B are the messages from the aircraft), which radars read with UF4, UF5, UF20 and UF21:
+Transponders keep data in 255 registers, numbered by their **BDS** code (*Comm-B data selector*: Comm-B are the messages from the aircraft). Radars read them with UF4, UF5, UF20 and UF21, mostly these:
 
 | Register | Content |
 | --- | --- |
@@ -60,6 +60,8 @@ Transponders keep data in registers, numbered by their **BDS** code (Comm-B data
 | BDS 4,0 | selected altitude, barometric setting |
 | BDS 5,0 | roll, track, ground speed, true airspeed |
 | BDS 6,0 | heading, indicated airspeed, Mach, vertical rate |
+
+**There are many more**: weather, ADS-B, waypoints, registration, versions of the equipment… See the [list of registers](registers.md).
 
 !!! note
 
@@ -91,6 +93,8 @@ UF only chooses the **header** of the reply: altitude for UF4, squawk for UF5. T
 
 - RR below 16: a short reply, DF4 or DF5, without register;
 - RR from 16: a long reply, DF20 or DF21, with a register. Its first digit is `RR - 16`; the second is `RRS` (reply request subfield), given in SD when DI is 3 or 7, and 0 otherwise.
+
+Any register can be asked in this way. For the usual ones:
 
 | RR | Register, when RRS is 0 |
 | ---: | --- |

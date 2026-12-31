@@ -32,6 +32,7 @@ It offers:
 
 - [Installation](install.md)
 - [Interrogations explained](interrogations.md): start here if radar codes and registers are new to you
+- [BDS registers](registers.md): what radars can ask for
 - [TCAS](tcas.md): the exchanges between aircraft, what is sent and received
 - [Sources of data](sources.md)
 - [Terminal interface](terminal.md)

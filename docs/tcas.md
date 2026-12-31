@@ -38,7 +38,7 @@ So the two columns are not two sides of the same exchange:
 
 ## UF0, UF16, DF16 and BDS 3,0
 
-These four are easy to mix up. The first three are messages; **BDS 3,0** is a register, a place in the memory of the transponder where the last RA is kept ([BDS registers](interrogations.md#bds-registers)).
+These four are easy to mix up. The first three are messages; **BDS 3,0** is a register, a place in the memory of the transponder where the last RA is kept ([BDS registers](registers.md)).
 
 | | UF0 | UF16 | DF16 | BDS 3,0 |
 | --- | --- | --- | --- | --- |

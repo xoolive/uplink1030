@@ -21,9 +21,10 @@
 | UF | uplink format | type of an interrogation: UF4, UF11… |
 | DF | downlink format | type of a reply: DF4, DF11… |
 | all-call | | UF11, a question to all aircraft: who is there? |
-| BDS | Comm-B data selector | number of a register of the transponder, such as BDS 2,0 for the callsign |
+| BDS | Comm-B data selector | number of a [register](registers.md) of the transponder, such as BDS 2,0 for the callsign |
 | Comm-A, Comm-B | | 56-bit messages: Comm-A to the aircraft, Comm-B from the aircraft |
 | Comm-C | | longer messages to the aircraft, in several parts |
+| ELS, EHS | elementary surveillance, enhanced surveillance | the two services which read the usual registers |
 | ELM | extended length message | what Comm-C messages make together |
 | II | interrogator identifier | radar code from 0 to 15 |
 | SI | surveillance identifier | radar code from 1 to 63 |

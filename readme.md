@@ -66,6 +66,7 @@ With `--redis-url`, events are published on Redis, and annotated with the callsi
 - [Sources of data](docs/sources.md): receivers, their options, recordings
 - [Terminal interface](docs/terminal.md): panels, columns, keys
 - [Output](docs/output.md): JSON format, 1090 MHz evidence, Redis
+- [BDS registers](docs/registers.md): what radars can ask for
 - [TCAS](docs/tcas.md): exchanges between aircraft
 - [Decoding and tuning](docs/decoding.md)
 - [Glossary](docs/glossary.md): what the acronyms mean

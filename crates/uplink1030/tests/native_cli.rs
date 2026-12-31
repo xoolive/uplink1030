@@ -427,3 +427,41 @@ fn rejects_output_overwriting_file_uri_and_nonterminal_tui() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("requires a terminal"));
 }
+#[cfg(feature = "simulate")]
+#[test]
+fn a_lost_device_is_opened_again_and_the_recording_goes_on() {
+    let (input, output) = (Fixture::new("cf32"), Fixture::new("jsonl"));
+    // One interrogation in the first of forty chunks of 4 ms.
+    let mut bytes = waveform();
+    let silence: Vec<u8> = [0.08f32, -0.03]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    while bytes.len() < 40 * 65_536 * 8 {
+        bytes.extend_from_slice(&silence); // the DC of the waveform
+    }
+    std::fs::write(&input.0, bytes).unwrap();
+    let uri = format!(
+        "simulate://{}?rate=16M&freq=1032M&fail=1&drop=0.1",
+        input.0.display()
+    );
+    let result = Command::new(env!("CARGO_BIN_EXE_uplink1030"))
+        .args([&uri, "--seconds", "0.15", "--stats", "-o"])
+        .arg(&output.0)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success(), "{stderr}");
+    for (part, count) in [
+        ("simulated device not found; retrying in 1 s", 1),
+        ("simulated device not found; retrying in 2 s", 1),
+        ("simulated device unplugged; retrying in 1 s", 1),
+        ("receiving again", 2),
+    ] {
+        assert_eq!(stderr.matches(part).count(), count, "{part}: {stderr}");
+    }
+    let rows = decoded(&std::fs::read(&output.0).unwrap());
+    assert_eq!(rows.len(), 2, "one for each connection");
+    let gap = rows[1]["timestamp"].as_f64().unwrap() - rows[0]["timestamp"].as_f64().unwrap();
+    assert!((3.0..6.0).contains(&gap), "{gap}");
+}

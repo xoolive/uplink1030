@@ -29,3 +29,5 @@ file = []
 hackrf = ["desperado/hackrf"]
 soapy = ["desperado/soapy"]
 airspy = ["desperado/airspy"]
+# Development: a recording served like an SDR, with its failures.
+simulate = []

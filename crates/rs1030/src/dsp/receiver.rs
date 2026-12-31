@@ -1,7 +1,7 @@
 //! Streaming recovery with P1/P2 and P6-first timing hypotheses.
 //! Uplink AP is not a free-standing checksum: blind addresses remain candidates.
 use crate::{
-    decode::{decode_frame, util::SpecialDesignator, DecodedUplink, UplinkFormat},
+    decode::{decode_frame, uf16::MuKind, util::SpecialDesignator, DecodedUplink, UplinkFormat},
     dsp::{
         detector::{Detection, Detector},
         timing::UplinkTiming,
@@ -10,6 +10,10 @@ use crate::{
 use num_complex::Complex32;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
+
+/// Confidence enough for a frame which carries its own check: all-calls and TCAS
+/// broadcasts have a fixed address, hence 24 parity bits to verify.
+const CHECKED_CONFIDENCE: f32 = 0.8;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Recovered {
@@ -25,8 +29,12 @@ pub struct Recovered {
     pub message: DecodedUplink,
 }
 impl Recovered {
+    /// A verified parity outweighs any waveform quality.
     fn score(&self) -> f32 {
-        self.decision_confidence + self.symbol_coherence * 0.5 + (-self.sync_correlation) * 0.2
+        f32::from(u8::from(self.message.icao24() == Some(0xffffff))) * 2.
+            + self.decision_confidence
+            + self.symbol_coherence * 0.5
+            + (-self.sync_correlation) * 0.2
     }
 }
 
@@ -41,6 +49,9 @@ pub struct Receiver {
     base: usize,
     processed_until: usize,
     recent: VecDeque<(usize, String)>,
+    rejected: usize,
+    last_rejected: Option<usize>,
+    noise: Option<f32>,
 }
 impl Receiver {
     pub fn new(
@@ -61,6 +72,9 @@ impl Receiver {
             base: 0,
             processed_until: 0,
             recent: VecDeque::new(),
+            rejected: 0,
+            last_rejected: None,
+            noise: None,
         }
     }
     /// Explicitly restrict addressed hypotheses to known addresses. All-calls
@@ -68,6 +82,15 @@ impl Receiver {
     pub fn with_known_only(mut self, enabled: bool) -> Self {
         self.known_only = enabled;
         self
+    }
+    /// Signals demodulated like an interrogation, but which make no valid frame:
+    /// collisions, wrong alignments, other modulations.
+    pub fn rejected(&self) -> usize {
+        self.rejected
+    }
+    /// Median magnitude between interrogations, over the latest samples.
+    pub fn noise(&self) -> Option<f32> {
+        self.noise
     }
     /// Empty final call flushes frames held for long-format lookahead.
     pub fn push(&mut self, chunk: &[Complex32], final_chunk: bool) -> Vec<Recovered> {
@@ -86,15 +109,23 @@ impl Receiver {
             .map(|d| (d, "p1_p2"))
             .collect();
         if self.p6_first {
-            detections.extend(p6_detections(&self.buffer, self.base, t, self.amplitude));
+            let (found, noise) = p6_detections(&self.buffer, self.base, t, self.amplitude);
+            detections.extend(found);
+            self.noise = noise.or(self.noise);
         }
+        // Decoded onsets, including the last one of the previous chunk.
+        let mut decoded: Vec<_> = self.recent.back().map(|r| r.0).into_iter().collect();
         let mut recovered = vec![];
+        let mut rejected = vec![];
         for (d, method) in detections {
             if d.p6_sample < self.processed_until || d.p6_sample >= safe_end {
                 continue;
             }
-            if let Some(r) = self.recover(d, method) {
-                recovered.push(r);
+            let p6 = d.p6_sample;
+            match self.recover(d, method) {
+                Ok(r) => recovered.push(r),
+                Err(true) => rejected.push(p6),
+                Err(false) => (),
             }
         }
         recovered.sort_by_key(|r| r.detection.p6_sample);
@@ -133,6 +164,20 @@ impl Receiver {
                 true
             }
         });
+        decoded.extend(grouped.iter().map(|r| r.detection.p6_sample));
+        // One count per transmission, and none when it was decoded after all.
+        let extent = t.p6_offset_samples + t.p6_data_offset_samples + 56 * t.samples_per_bit;
+        rejected.sort_unstable();
+        for p6 in rejected {
+            let decoded = decoded.iter().any(|s| s.abs_diff(p6) < extent);
+            let counted = self
+                .last_rejected
+                .is_some_and(|s| p6.saturating_sub(s) < extent);
+            if !decoded && !counted {
+                self.rejected += 1;
+                self.last_rejected = Some(p6);
+            }
+        }
         self.processed_until = safe_end;
         if !final_chunk {
             let keep = 2 * lookahead;
@@ -145,11 +190,13 @@ impl Receiver {
         grouped
     }
 
-    fn recover(&self, nominal: Detection, method: &'static str) -> Option<Recovered> {
+    /// The best frame for this onset, or whether anything looked like one.
+    fn recover(&self, nominal: Detection, method: &'static str) -> Result<Recovered, bool> {
         let t = self.timing;
         let spb = t.samples_per_bit;
         let local = nominal.p6_sample - self.base;
         let mut best: Option<Recovered> = None;
+        let mut modulated = false;
         let mut offsets = vec![0isize];
         let extent = if method == "p6" { 4 * spb } else { 2 * spb };
         for n in 1..=extent {
@@ -206,7 +253,7 @@ impl Receiver {
                 let doubled = c.iter().map(|z| z * z).sum::<Complex32>();
                 let phase = 0.5 * doubled.arg();
                 for rotation in [0., phase] {
-                    let mut rot = Complex32::from_polar(1., -rotation);
+                    let rot = Complex32::from_polar(1., -rotation);
                     let sync = p6 + t.p6_sync_samples;
                     let mut sync_corr = Complex32::default();
                     let mut pre = 0.;
@@ -218,20 +265,18 @@ impl Receiver {
                         pre += b.norm_sqr();
                         post += a.norm_sqr();
                     }
-                    let mut sync_real = (sync_corr * rot).re / (pre * post).sqrt().max(1e-12);
+                    let sync_real = (sync_corr * rot).re / (pre * post).sqrt().max(1e-12);
                     if !sync_real.is_finite() {
                         continue;
                     }
-                    // Resolve the squared-correlation π ambiguity using P6 sync,
-                    // never by guessing an arbitrary target address.
-                    let inverted = sync_real > 0.;
-                    if inverted {
-                        rot = -rot;
-                        sync_real = -sync_real;
-                    }
-                    if sync_real > -0.15 {
-                        continue;
-                    }
+                    // The phase reversal is what tells P6 from any other onset: a
+                    // positive correlation is a wrong alignment, not an inverted
+                    // carrier. `phase` is within ±π/2 per bit, i.e. ±1 MHz, far
+                    // beyond any transmitter's offset, so no ambiguity is left.
+                    // It may still be hidden, probably by P5: radars send it over the
+                    // reversal of all-calls to silence aircraft out of the main
+                    // beam. Only frames with their own check do without.
+                    let reversal = sync_real <= -0.15;
                     let confidence = c
                         .iter()
                         .map(|z| (z * rot).re.abs() / z.norm().max(1e-12))
@@ -239,10 +284,12 @@ impl Receiver {
                         / bits as f32;
                     if !confidence.is_finite()
                         || !coherence.is_finite()
-                        || confidence < self.confidence
+                        || confidence < self.confidence.min(CHECKED_CONFIDENCE)
                     {
                         continue;
                     }
+                    let confident = reversal && confidence >= self.confidence;
+                    modulated |= confident;
                     let mut frame = vec![0u8; bits / 8];
                     for (n, z) in c.iter().enumerate() {
                         if (z * rot).re < 0. {
@@ -274,7 +321,18 @@ impl Receiver {
                     if all_call && address != 0xffffff {
                         continue;
                     }
+                    let checked = all_call
+                        || (address == 0xffffff
+                            && matches!(&message.payload, UplinkFormat::Uf16(m) if m.acas.kind == MuKind::AcasBroadcast));
+                    if !confident && !checked {
+                        continue;
+                    }
                     let known_match = self.known.as_ref().is_some_and(|k| k.contains(&address));
+                    // Any 112 bits starting with 11 make an UF24: there is nothing
+                    // to verify but the address, when it is known to be around.
+                    if matches!(message.payload, UplinkFormat::Uf24(_)) && !known_match {
+                        continue;
+                    }
                     if !all_call && self.known_only && !known_match {
                         continue;
                     }
@@ -285,8 +343,7 @@ impl Receiver {
                         detection,
                         detection_method: method,
                         demodulation_offset_samples: offset,
-                        phase_rotation_rad: rotation
-                            + if inverted { std::f32::consts::PI } else { 0. },
+                        phase_rotation_rad: rotation,
                         decision_confidence: confidence,
                         symbol_coherence: coherence / bits as f32,
                         sync_correlation: sync_real,
@@ -310,7 +367,7 @@ impl Receiver {
                 }
             }
         }
-        best
+        best.ok_or(modulated)
     }
 }
 
@@ -346,12 +403,12 @@ fn p6_detections(
     base: usize,
     t: UplinkTiming,
     floor: f32,
-) -> Vec<(Detection, &'static str)> {
+) -> (Vec<(Detection, &'static str)>, Option<f32>) {
     let spb = t.samples_per_bit;
     let width = 2 * spb;
     let short_extent = t.p6_data_offset_samples + 56 * spb;
     if iq.len() <= short_extent + width + 1 {
-        return vec![];
+        return (vec![], None);
     }
     let mut sums = Vec::with_capacity(iq.len() + 1);
     sums.push(0f64);
@@ -399,7 +456,7 @@ fn p6_detections(
         }
         previous = current;
     }
-    out
+    (out, Some(median))
 }
 
 #[cfg(test)]
@@ -547,6 +604,65 @@ mod tests {
             .any(|r| r.message.raw == crate::bits::bytes_to_hex(&f)
                 && r.detection.num_bits == 112
                 && r.address_validation == "unverified"));
+    }
+
+    /// A TCAS broadcast starts with a one: aligned one bit late, its P6 guard
+    /// looks like a perfect inverted sync. It used to win over the right
+    /// alignment, and be reported as an UF24 with every bit inverted.
+    #[test]
+    fn tcas_broadcast_is_not_an_inverted_uf24() {
+        let f = frame(
+            &[0x80, 0x80, 0, 0, 0x32, 0, 0, 0, 0x39, 0x4a, 0x0b],
+            0xffffff,
+        );
+        for rate in [8_000_000, 16_000_000, 20_000_000] {
+            let t = UplinkTiming::from_sample_rate(rate).unwrap();
+            let mut iq = waveform(&f, t);
+            for width in 0..3 {
+                // Band-limited transitions, as after the channel filter.
+                for n in (1..iq.len()).rev().take_while(|_| width > 0) {
+                    iq[n] = (iq[n] + iq[n - 1]) * 0.5;
+                }
+                for rotation in [-0.1, 0., 0.1] {
+                    let turn = rotation * 8e6 / rate as f32;
+                    let iq: Vec<_> = iq
+                        .iter()
+                        .enumerate()
+                        .map(|(n, s)| s * Complex32::from_polar(1., turn * n as f32))
+                        .collect();
+                    let mut r = Receiver::new(t, None, 0.9, 0.025, true);
+                    let events: Vec<_> = r
+                        .push(&iq, true)
+                        .into_iter()
+                        .map(|r| r.message.raw)
+                        .collect();
+                    assert_eq!(
+                        events,
+                        [crate::bits::bytes_to_hex(&f)],
+                        "rate {rate}, smoothing {width}, rotation {rotation}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_sync_reversal_needs_a_verified_parity() {
+        let t = UplinkTiming::from_sample_rate(16_000_000).unwrap();
+        let decode = |f: &[u8]| {
+            let mut iq = waveform(f, t);
+            // P5: 0.8 us of carrier centred on the reversal, stronger than P6.
+            let sync = 200 + t.p6_offset_samples + t.p6_sync_samples;
+            for s in &mut iq[sync - t.p1_samples / 2..sync + t.p1_samples / 2] {
+                *s += Complex32::new(0.15, 0.);
+            }
+            Receiver::new(t, None, 0.9, 0.025, true).push(&iq, true)
+        };
+        let all_call = frame(&[0x58, 0x98, 0, 0], 0xffffff);
+        let events = decode(&all_call);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].message.raw, crate::bits::bytes_to_hex(&all_call));
+        assert!(decode(&frame(&[0x20, 0xa9, 0x30, 0x40], 0x39bda4)).is_empty());
     }
 
     #[test]

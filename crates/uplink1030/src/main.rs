@@ -1,23 +1,29 @@
 use clap::Parser;
 use num_complex::Complex32;
-use rs1030::stream::{Options, Stream};
+use rs1030::{
+    quality::Quality,
+    stream::{Options, Stream},
+};
 use std::{
     collections::HashSet,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 mod activity;
 mod catalogue;
 mod downlink;
 mod output;
+mod reception;
 mod redis;
 mod replay;
 mod schema;
 mod source;
 mod timestamps;
 mod tui;
+use reception::{Link, State};
 use source::{Source, SourceError};
 use timestamps::{system_now, ArrivalClock, EventContext};
 
@@ -101,8 +107,9 @@ struct Args {
     #[arg(long, default_value = "0.90")]
     min_confidence: f32,
     /// P6 rising-edge amplitude floor for normalized IQ (0 = relative threshold only).
-    #[arg(long, default_value = "0.025")]
-    p6_min_amplitude: f32,
+    /// Default: 0 for an Airspy, otherwise 0.025.
+    #[arg(long)]
+    p6_min_amplitude: Option<f32>,
     /// Use only the original P1/P2 detector, disabling supplementary P6 recovery.
     #[arg(long)]
     no_p6_first: bool,
@@ -199,7 +206,7 @@ async fn open_output(
         Some(tokio::select! {
             biased;
             _ = redis::cancelled(&stopped) => return Err("Redis connection interrupted".into()),
-            publisher = redis::Publisher::connect(url, args.redis_topic.clone(), std::time::Duration::from_secs(args.redis_retry_interval)) => publisher?,
+            publisher = redis::Publisher::connect(url, args.redis_topic.clone(), Duration::from_secs(args.redis_retry_interval)) => publisher?,
         })
     } else {
         None
@@ -288,8 +295,9 @@ async fn run() -> Result<(), SourceError> {
     }
     if !args.min_confidence.is_finite()
         || !(0.0..=1.0).contains(&args.min_confidence)
-        || !args.p6_min_amplitude.is_finite()
-        || args.p6_min_amplitude < 0.
+        || args
+            .p6_min_amplitude
+            .is_some_and(|floor| !floor.is_finite() || floor < 0.)
     {
         return Err("invalid confidence or P6 amplitude threshold".into());
     }
@@ -359,9 +367,11 @@ async fn run() -> Result<(), SourceError> {
     let mut total_samples = 0usize;
     let mut total_decoder_samples = 0usize;
     let mut resampled_sources = 0usize;
+    let mut rejected = 0usize;
     let mut source_count = 0;
     let mut quit = false;
-    for spec in &specs {
+    let mut remaining = specs.iter();
+    while let Some(spec) = remaining.next() {
         // Separate recordings can use unrelated UTC/relative clocks. Keep JSON totals,
         // but never mix their rolling activity or scan histories.
         if source_count > 0 {
@@ -375,21 +385,20 @@ async fn run() -> Result<(), SourceError> {
         let offset = args
             .frequency_offset_hz
             .unwrap_or(rs1030::stream::UPLINK_HZ as f64 - source.center_frequency as f64);
-        let mut stream = Stream::new(
-            source.sample_rate,
-            source.center_frequency,
-            Options {
-                decode_rate: requested_decode_rate,
-                frequency_offset_hz: Some(offset),
-                lowpass_hz: args.lowpass_hz,
-                min_confidence: args.min_confidence,
-                p6_min_amplitude: args.p6_min_amplitude,
-                p6_first: !args.no_p6_first,
-                remove_dc: !args.no_dc_removal,
-                known: known.clone(),
-                known_only: args.known_only,
-            },
-        )?;
+        let options = Options {
+            decode_rate: requested_decode_rate,
+            frequency_offset_hz: Some(offset),
+            lowpass_hz: args.lowpass_hz,
+            min_confidence: args.min_confidence,
+            p6_min_amplitude: args
+                .p6_min_amplitude
+                .unwrap_or_else(|| source.p6_min_amplitude()),
+            p6_first: !args.no_p6_first,
+            remove_dc: !args.no_dc_removal,
+            known: known.clone(),
+            known_only: args.known_only,
+        };
+        let mut stream = Stream::new(source.sample_rate, source.center_frequency, options.clone())?;
         let decode_rate = stream.decode_rate();
         if decode_rate != source.sample_rate {
             resampled_sources += 1;
@@ -405,7 +414,7 @@ async fn run() -> Result<(), SourceError> {
         // Retain anchors through frame lookahead, timing searches and centered
         // FIR lookahead. Pruning happens after event emission, never before it.
         let retain_input = stream.input_lookahead();
-        let mut context = EventContext {
+        let new_context = || EventContext {
             decode_rate,
             start,
             debug: args.debug,
@@ -417,7 +426,6 @@ async fn run() -> Result<(), SourceError> {
         let max_samples = args
             .seconds
             .map(|seconds| (seconds * sample_rate as f64) as usize);
-        let mut samples = 0usize;
         source_count += 1;
         if !args.interactive {
             eprintln!(
@@ -433,76 +441,177 @@ async fn run() -> Result<(), SourceError> {
             );
         }
         let live = source.is_live();
-        source::for_each_sample_chunk(&source, |mut chunk| {
-            let arrival_time = system_now();
-            let read_len = chunk.len();
-            if stopped.load(Ordering::Relaxed)
-                || !output.poll(spec, samples as f64 / sample_rate as f64, false)?
-            {
-                quit = true;
-                return Ok(false);
-            }
-            if let Some(max) = max_samples {
-                chunk.truncate(max.saturating_sub(samples));
-            }
-            if let Some(clock) = &mut context.arrivals {
-                clock.record(samples, read_len, chunk.len(), arrival_time);
-            }
-            if let Some(notch) = &mut notch {
-                notch.apply(&mut chunk);
-            }
-            samples += chunk.len();
-            let before = stream.decoded_samples();
-            for r in stream.push(&mut chunk) {
-                if stopped.load(Ordering::Relaxed) {
-                    break;
-                }
-                emit(&mut output, r, &context)?;
-            }
-            total_decoder_samples += stream.decoded_samples() - before;
-            quit |= stopped.load(Ordering::Relaxed);
-            if let Some(clock) = &mut context.arrivals {
-                clock.prune(samples);
-            }
-            output.advance(if live {
-                arrival_time
+        output.file = source.file_path().is_some();
+        let device = source.is_device();
+        output.link = device.then(Link::new);
+        // Samples of the previous connections, and what the screen shows: files
+        // progress with their samples, devices with time, lost or not.
+        let mut received = 0usize;
+        let opened = Instant::now();
+        let elapsed = |samples: usize| {
+            if device {
+                opened.elapsed().as_secs_f64()
             } else {
-                start.unwrap_or(0.) + samples as f64 / sample_rate as f64
-            });
-            Ok(!quit && max_samples.is_none_or(|max| samples < max))
-        })
-        .await?;
-        if !quit {
-            let before = stream.decoded_samples();
-            for r in stream.finish() {
-                if stopped.load(Ordering::Relaxed) {
-                    break;
-                }
-                emit(&mut output, r, &context)?;
+                samples as f64 / sample_rate as f64
             }
-            total_decoder_samples += stream.decoded_samples() - before;
+        };
+        // Once, or until told to stop: a device which fails is opened again, with a
+        // new receiver since the samples are not contiguous.
+        loop {
+            let mut samples = 0usize;
+            let mut context = new_context();
+            output.receiver(Quality::new(sample_rate, device));
+            if !output.poll(spec, elapsed(received), false)? {
+                quit = true;
+                break;
+            }
+            // Failures of the outputs stop the program, whatever the source.
+            let mut fatal = false;
+            let result = source::for_each_sample_chunk(&source, |chunk| {
+                let result = (|mut chunk: Vec<Complex32>| {
+                    let arrival_time = system_now();
+                    let arrival = Instant::now();
+                    let read_len = chunk.len();
+                    if stopped.load(Ordering::Relaxed)
+                        || !output.poll(spec, elapsed(samples), false)?
+                    {
+                        quit = true;
+                        return Ok(false);
+                    }
+                    if let Some(quality) = &mut output.quality {
+                        quality.record(&chunk, arrival);
+                    }
+                    if read_len > 0 {
+                        if let Some(link) = &mut output.link {
+                            if link.state == State::Reconnecting && !args.interactive {
+                                eprintln!("{spec}: receiving again");
+                            }
+                            link.received();
+                        }
+                    }
+                    if let Some(max) = max_samples {
+                        chunk.truncate(max.saturating_sub(received + samples));
+                    }
+                    if let Some(clock) = &mut context.arrivals {
+                        clock.record(samples, read_len, chunk.len(), arrival_time);
+                    }
+                    if let Some(notch) = &mut notch {
+                        notch.apply(&mut chunk);
+                    }
+                    samples += chunk.len();
+                    let before = stream.decoded_samples();
+                    for r in stream.push(&mut chunk) {
+                        if stopped.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        emit(&mut output, r, &context)?;
+                    }
+                    total_decoder_samples += stream.decoded_samples() - before;
+                    output.reception(stream.rejected(), stream.noise());
+                    quit |= stopped.load(Ordering::Relaxed);
+                    if let Some(clock) = &mut context.arrivals {
+                        clock.prune(samples);
+                    }
+                    output.advance(if live {
+                        arrival_time
+                    } else {
+                        start.unwrap_or(0.) + samples as f64 / sample_rate as f64
+                    });
+                    if let Some(quality) = &mut output.quality {
+                        quality.busy(arrival.elapsed());
+                    }
+                    Ok(!quit && max_samples.is_none_or(|max| received + samples < max))
+                })(chunk);
+                fatal |= result.is_err();
+                result
+            })
+            .await;
+            let failure = match result {
+                Err(error) if fatal || !device => return Err(error),
+                Err(error) => Some(error.to_string()),
+                Ok(()) => None,
+            };
+            if !quit {
+                let before = stream.decoded_samples();
+                for r in stream.finish() {
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    emit(&mut output, r, &context)?;
+                }
+                total_decoder_samples += stream.decoded_samples() - before;
+            }
+            quit |= stopped.load(Ordering::Relaxed);
+            rejected += stream.rejected();
+            total_samples += samples;
+            received += samples;
+            let (Some(failure), false) = (failure, quit) else {
+                break;
+            };
+            output.flush()?;
+            let delay = output
+                .link
+                .get_or_insert_with(Link::new)
+                .failed(failure.clone());
+            if !args.interactive {
+                eprintln!("{spec}: {failure}; retrying in {} s", delay.as_secs());
+            }
+            let retry_at = Instant::now() + delay;
+            while !quit && Instant::now() < retry_at {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                output.advance(system_now());
+                quit = stopped.load(Ordering::Relaxed)
+                    || !output.poll(spec, elapsed(received), false)?;
+            }
+            if quit {
+                break;
+            }
+            stream = Stream::new(source.sample_rate, source.center_frequency, options.clone())?;
         }
-        quit |= stopped.load(Ordering::Relaxed);
-        total_samples += samples;
+        let elapsed = elapsed(received);
         output.flush()?;
         if quit {
             break;
         }
-        if output.is_interactive() && source_count == specs.len() {
+        if output.is_interactive() && remaining.len() == 0 {
             while !stopped.load(Ordering::Relaxed)
-                && output.poll(spec, samples as f64 / sample_rate as f64, true)?
+                && !output.restart
+                && output.poll(spec, elapsed, true)?
             {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if output.restart {
+                output.reset_activity();
+                remaining = specs.iter();
+                source_count = 0;
+                total_samples = 0;
+                total_decoder_samples = 0;
+                resampled_sources = 0;
+                rejected = 0;
             }
         }
     }
-    let mut summary = serde_json::json!({"sources_processed":source_count,"samples_processed":total_samples,"decoded_messages":output.decoded,"uf_counts":output.counts,"addressed_messages_are_candidates":true});
+    let mut summary = serde_json::json!({"sources_processed":source_count,"samples_processed":total_samples,"decoded_messages":output.decoded,"undecoded_signals":rejected,"uf_counts":output.counts,"addressed_messages_are_candidates":true});
     if resampled_sources > 0 {
         summary["decoder_samples_processed"] = total_decoder_samples.into();
         summary["resampled_sources"] = resampled_sources.into();
     }
+    let failure = output.link.take().and_then(|link| link.failure);
     output.finish()?;
     drop(output);
+    // The terminal interface took its messages away with it.
+    if let (Some(last), true) = (failure, args.interactive) {
+        eprintln!(
+            "last source error, {}: {}{}",
+            last.time,
+            last.message,
+            if last.count > 1 {
+                format!(" (×{})", last.count)
+            } else {
+                String::new()
+            }
+        );
+    }
     if args.stats {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     }

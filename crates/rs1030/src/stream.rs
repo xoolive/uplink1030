@@ -17,6 +17,11 @@ use crate::dsp::{
 /// The uplink carrier.
 pub const UPLINK_HZ: u32 = 1_030_000_000;
 
+/// The default amplitude floor of P6: it suits the HackRF and recordings.
+pub const P6_MIN_AMPLITUDE: f32 = 0.025;
+/// The levels of an Airspy are lower: detection only relies on its noise.
+pub const AIRSPY_P6_MIN_AMPLITUDE: f32 = 0.;
+
 /// How the chain decodes; `Default` is the CLI's.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -48,7 +53,7 @@ impl Default for Options {
             frequency_offset_hz: None,
             lowpass_hz: 3_500_000.,
             min_confidence: 0.90,
-            p6_min_amplitude: 0.025,
+            p6_min_amplitude: P6_MIN_AMPLITUDE,
             p6_first: true,
             remove_dc: true,
             known: None,
@@ -144,6 +149,17 @@ impl Stream {
     /// counts in these).
     pub fn decoded_samples(&self) -> usize {
         self.decoded
+    }
+
+    /// Signals which looked like interrogations but made no valid frame.
+    pub fn rejected(&self) -> usize {
+        self.receiver.rejected()
+    }
+
+    /// Noise level in dB, on the scale of `rssi`.
+    pub fn noise(&self) -> Option<f64> {
+        let noise = self.receiver.noise().filter(|n| *n > 0.)?;
+        Some(20. * f64::from(noise).log10())
     }
 
     /// Filters `chunk` in place, then the interrogations it completes.

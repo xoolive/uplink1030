@@ -19,6 +19,8 @@ nav = [
 ]
 
 [project.theme]
+logo = "images/logo.svg"
+favicon = "images/favicon.png"
 features = [
   "content.code.annotate",
   "content.code.copy",
@@ -30,7 +32,6 @@ features = [
 ]
 
 [project.theme.icon]
-logo = "lucide/radar"
 repo = "fontawesome/brands/github"
 
 [[project.theme.palette]]

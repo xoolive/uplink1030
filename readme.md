@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="docs/images/logo.svg" alt="uplink1030 logo" width="200"/>
+</div>
+
 # uplink1030
 
 **uplink1030** receives and decodes Mode S **interrogations** on 1030 MHz: the questions that radars and aircraft send to transponders. It is the other half of the conversation decoded by [jet1090](https://github.com/xoolive/jet1090/) on 1090 MHz.

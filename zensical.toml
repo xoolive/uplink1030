@@ -1,0 +1,57 @@
+[project]
+site_name = "uplink1030"
+site_description = "Receive and decode Mode S interrogations on 1030 MHz"
+site_url = "https://mode-s.org/uplink1030/"
+repo_name = "xoolive/uplink1030"
+repo_url = "https://github.com/xoolive/uplink1030/"
+extra_css = ["stylesheets/extra.css"]
+nav = [
+  { "Home" = "index.md" },
+  { "Installation" = "install.md" },
+  { "Interrogations explained" = "interrogations.md" },
+  { "Sources of data" = "sources.md" },
+  { "Terminal interface" = "terminal.md" },
+  { "Output" = "output.md" },
+  { "Replay" = "replay.md" },
+  { "Decoding and tuning" = "decoding.md" },
+  { "Library" = "library.md" },
+  { "Contribute" = "contribute.md" },
+]
+
+[project.theme]
+features = [
+  "content.code.annotate",
+  "content.code.copy",
+  "navigation.expand",
+  "navigation.footer",
+  "navigation.indexes",
+  "search.highlight",
+  "search.suggest",
+]
+
+[project.theme.icon]
+logo = "lucide/radar"
+repo = "fontawesome/brands/github"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+primary = "uplink1030"
+accent = "uplink1030"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "uplink1030"
+accent = "uplink1030"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "uplink1030"
+accent = "uplink1030"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"

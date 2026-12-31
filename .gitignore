@@ -3,3 +3,7 @@ samples
 
 # Local analysis utilities are not part of the receiver project.
 /scripts/
+
+# Documentation, once built
+/site
+/.cache

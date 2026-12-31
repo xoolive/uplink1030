@@ -14,13 +14,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use desperado::dsp::spectrum::SpectrumTap;
 use desperado::{DeviceConfig, Gain, GainElement, GainElementName, IqAsyncSource};
 use futures::StreamExt;
-use rs1030::quality::{Quality, Report, AIRSPY_FULL_SCALE, FULL_SCALE};
+use rs1030::quality::{Quality, Report};
 use rs1030::stream::{Options, Stream, AIRSPY_P6_MIN_AMPLITUDE, P6_MIN_AMPLITUDE, UPLINK_HZ};
 
 /// A device which sends nothing for this long is lost.
 const STALL: Duration = Duration::from_secs(5);
 /// Commands are read at least this often, samples or not.
 const POLL: Duration = Duration::from_millis(100);
+/// Closing the device is not waited for longer.
+const CLOSE: Duration = Duration::from_secs(2);
 
 /// The lowest I/Q rate the decoder takes (8 MS/s: an Airspy at 10 MS/s,
 /// the Mini included though it lists 3 and 6 MS/s only).
@@ -70,7 +72,8 @@ pub struct UplinkReception {
     pub noise_db: Option<f64>,
     /// Levels of the messages; none without messages.
     pub levels: Option<UplinkLevels>,
-    /// Share of saturated samples (0..1): lower the gain when not zero.
+    /// Share of saturated samples (0..1): lower the gain when not zero. An
+    /// Airspy's tuner may saturate before its converter: zero does not exclude it.
     pub saturated: f64,
     /// Computing time over signal time: near 1, samples get lost.
     pub load: f64,
@@ -150,6 +153,7 @@ pub struct UplinkSettings {
 
 enum Command {
     Gain(Gain, Sender<Result<(), String>>),
+    BiasTee(bool, Sender<Result<(), String>>),
     Spectrum(Option<(usize, f64)>),
     Stop,
 }
@@ -189,10 +193,10 @@ impl UplinkReceiver {
         let uri = tuned(&settings.device, settings.center_hz, settings.sample_rate);
         let device =
             DeviceConfig::from_str(&uri).map_err(|e| UplinkReceiverError::Source(e.to_string()))?;
-        let (p6_min_amplitude, full_scale) = if matches!(device, DeviceConfig::Airspy(_)) {
-            (AIRSPY_P6_MIN_AMPLITUDE, AIRSPY_FULL_SCALE)
+        let p6_min_amplitude = if matches!(device, DeviceConfig::Airspy(_)) {
+            AIRSPY_P6_MIN_AMPLITUDE
         } else {
-            (P6_MIN_AMPLITUDE, FULL_SCALE)
+            P6_MIN_AMPLITUDE
         };
         let options = Options {
             p6_min_amplitude,
@@ -208,7 +212,7 @@ impl UplinkReceiver {
             listener,
             messages: messages.clone(),
             spectrum: None,
-            quality: Quality::new(settings.sample_rate, full_scale, true),
+            quality: Quality::new(settings.sample_rate, true),
             sample_rate: settings.sample_rate,
             center_mhz: settings.center_hz as f64 / 1e6,
         };
@@ -249,12 +253,14 @@ impl UplinkReceiver {
 
     /// Applied without interrupting the samples.
     pub fn set_gain(&self, gain: UplinkGain) -> Result<(), UplinkReceiverError> {
-        let (reply, answer) = mpsc::channel();
-        self.send(Command::Gain(gain.into(), reply))?;
-        answer
-            .recv()
-            .map_err(|_| UplinkReceiverError::Stopped)?
-            .map_err(UplinkReceiverError::Refused)
+        self.ask(|reply| Command::Gain(gain.into(), reply))
+    }
+
+    /// Powers what is on the antenna connector (an external LNA) or not, without
+    /// interrupting the samples. Off unless `device` says `bias_tee=1`, and turned
+    /// off when the receiver stops.
+    pub fn set_bias_tee(&self, on: bool) -> Result<(), UplinkReceiverError> {
+        self.ask(|reply| Command::BiasTee(on, reply))
     }
 
     /// The captured band's spectrum through `on_spectrum`: `size` points,
@@ -288,6 +294,18 @@ impl UplinkReceiver {
 }
 
 impl UplinkReceiver {
+    /// Sends a command and waits for the device's answer.
+    fn ask(
+        &self,
+        command: impl FnOnce(Sender<Result<(), String>>) -> Command,
+    ) -> Result<(), UplinkReceiverError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(command(reply))?;
+        answer
+            .recv()
+            .map_err(|_| UplinkReceiverError::Stopped)?
+            .map_err(UplinkReceiverError::Refused)
+    }
     fn send(&self, command: Command) -> Result<(), UplinkReceiverError> {
         let guard = self
             .commands
@@ -330,16 +348,32 @@ impl Worker {
         mut source: IqAsyncSource,
         inbox: Receiver<Command>,
     ) {
+        self.receive(&runtime, &mut source, inbox);
+        // Closed before `on_stopped`: the bias tee is off and the device free, even
+        // if the application ends at once.
+        let _ = runtime.block_on(async { tokio::time::timeout(CLOSE, source.stop()).await });
+        drop(source);
+        runtime.shutdown_background();
+        self.listener.on_stopped();
+    }
+
+    /// Until told to stop, or the device is lost.
+    fn receive(
+        &mut self,
+        runtime: &tokio::runtime::Runtime,
+        source: &mut IqAsyncSource,
+        inbox: Receiver<Command>,
+    ) {
         let mut last = Instant::now();
         loop {
             loop {
                 match inbox.try_recv() {
-                    Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
-                        self.listener.on_stopped();
-                        return;
-                    }
+                    Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                     Ok(Command::Gain(gain, reply)) => {
                         let _ = reply.send(source.set_gain(gain).map_err(|e| e.to_string()));
+                    }
+                    Ok(Command::BiasTee(on, reply)) => {
+                        let _ = reply.send(source.set_bias_tee(on).map_err(|e| e.to_string()));
                     }
                     Ok(Command::Spectrum(settings)) => {
                         self.spectrum = settings.map(|(size, lines)| SpectrumTap::new(size, lines));
@@ -353,19 +387,14 @@ impl Worker {
                 Err(_) => {
                     self.listener
                         .on_error(format!("no samples for {} s", STALL.as_secs()));
-                    self.listener.on_stopped();
                     return;
                 }
                 Ok(Some(Ok(samples))) => samples,
                 Ok(Some(Err(e))) => {
                     self.listener.on_error(e.to_string());
-                    self.listener.on_stopped();
                     return;
                 }
-                Ok(None) => {
-                    self.listener.on_stopped();
-                    return;
-                }
+                Ok(None) => return,
             };
             // The chunk's last sample arrived now: earlier ones by their
             // distance to it (the device's clock, not the host's, between).
@@ -471,7 +500,7 @@ mod tests {
             listener: log.clone(),
             messages: Arc::default(),
             spectrum: None,
-            quality: Quality::new(8_000_000, FULL_SCALE, true),
+            quality: Quality::new(8_000_000, true),
             sample_rate: 8_000_000,
             center_mhz: 1030.,
         };

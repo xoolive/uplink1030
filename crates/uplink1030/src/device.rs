@@ -1,5 +1,5 @@
-//! SDR settings: the defaults for 1030 MHz, and the options Desperado's URIs
-//! accept without applying them, or ignore without a word.
+//! SDR settings: the defaults for 1030 MHz. Desperado reads the options, and
+//! refuses those it does not know.
 use super::{parse_rate, SourceError, DEFAULT_RATE, UPLINK_HZ};
 use desperado::DeviceConfig;
 
@@ -7,19 +7,7 @@ pub struct Options {
     pub sample_rate: u32,
     pub center_frequency: u32,
     gain: bool,
-    bias_tee: Option<bool>,
-    #[cfg(feature = "airspy")]
-    serial: Option<u64>,
-    lna: Option<u32>,
-    vga: Option<u32>,
-}
-
-fn parse_bool(key: &str, value: &str) -> Result<bool, SourceError> {
-    match value.to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => Ok(true),
-        "0" | "false" | "off" | "no" => Ok(false),
-        _ => Err(format!("invalid {key} '{value}': expected true or false").into()),
-    }
+    stages: bool,
 }
 
 impl Options {
@@ -35,94 +23,49 @@ impl Options {
             sample_rate,
             center_frequency,
             gain: false,
-            bias_tee: None,
-            #[cfg(feature = "airspy")]
-            serial: None,
-            lna: None,
-            vga: None,
+            stages: false,
         };
-        let mut stages = false;
         let query = spec.split_once('?').map_or("", |(_, query)| query);
-        for param in query.split('&').filter(|param| !param.is_empty()) {
-            let (key, value) = param
-                .split_once('=')
-                .ok_or_else(|| format!("{scheme} option '{param}' has no value"))?;
-            match (scheme, key) {
-                (_, "rate" | "sample_rate") => options.sample_rate = parse_rate(value)?,
-                (_, "freq" | "frequency") => options.center_frequency = parse_rate(value)?,
-                (_, "gain") => options.gain = true,
-                (_, "bias_tee" | "bias-tee") => options.bias_tee = Some(parse_bool(key, value)?),
-                #[cfg(feature = "airspy")]
-                ("airspy", "serial") => {
-                    options.serial = Some(desperado::sdr::parse_airspy_serial(value)?)
-                }
-                (
-                    "airspy",
-                    "lna" | "lna_gain" | "mix" | "mixer" | "mixer_gain" | "if" | "if_gain" | "vga"
-                    | "vga_gain",
-                ) => stages = true,
-                ("airspy", "gain_mode" | "gain-mode") => (),
-                ("hackrf", "lna" | "lna_gain") => {
-                    stages = true;
-                    options.lna = Some(value.parse().map_err(|_| format!("invalid {param}"))?);
-                }
-                ("hackrf", "vga" | "vga_gain") => {
-                    stages = true;
-                    options.vga = Some(value.parse().map_err(|_| format!("invalid {param}"))?);
-                }
-                ("hackrf", "amp" | "amp_enable") => {
-                    parse_bool(key, value)?;
-                }
-                _ => {
-                    let known = match scheme {
-                        "airspy" => ", serial, lna_gain, mixer_gain, vga_gain, gain_mode",
-                        "hackrf" => ", lna_gain, vga_gain, amp",
-                        _ => "",
-                    };
-                    return Err(format!(
-                        "unknown {scheme} option '{key}': expected rate, freq, gain, bias_tee{known}"
-                    )
-                    .into());
-                }
+        for (key, value) in query.split('&').filter_map(|param| param.split_once('=')) {
+            match key {
+                "rate" | "sample_rate" => options.sample_rate = parse_rate(value)?,
+                "freq" | "frequency" => options.center_frequency = parse_rate(value)?,
+                "gain" => options.gain = true,
+                "lna" | "lna_gain" | "mix" | "mixer" | "mixer_gain" | "if" | "if_gain" | "vga"
+                | "vga_gain" => options.stages = true,
+                _ => (),
             }
         }
-        if options.gain && stages {
+        if options.gain && options.stages {
             return Err("give either gain or the gain of each stage, not both".into());
         }
-        options.gain |= stages;
         Ok(options)
     }
 
     pub fn apply(&self, config: &mut DeviceConfig) {
+        if self.gain {
+            return;
+        }
         match config {
+            // As jet1090: the highest sensitivity preset.
             #[cfg(feature = "airspy")]
-            DeviceConfig::Airspy(c) => {
-                if let Some(serial) = self.serial {
-                    c.device = desperado::airspy::DeviceSelector::Serial(serial);
-                }
-                c.bias_tee = self.bias_tee.unwrap_or(false);
-                if !self.gain {
-                    // As jet1090: the highest sensitivity preset.
-                    c.gain = desperado::Gain::Manual(50.);
-                }
-            }
+            DeviceConfig::Airspy(c) if !self.stages => c.gain = desperado::Gain::Manual(50.),
             #[cfg(feature = "hackrf")]
             DeviceConfig::HackRf(c) => {
                 use desperado::{Gain, GainElement, GainElementName};
-                c.bias_tee = self.bias_tee.unwrap_or(false);
-                if !self.gain || self.lna.is_some() || self.vga.is_some() {
-                    let stage = |name, db: u32| GainElement {
-                        name,
-                        value_db: db.into(),
-                    };
-                    c.gain = Gain::Elements(vec![
-                        stage(GainElementName::Lna, self.lna.unwrap_or(16)),
-                        stage(GainElementName::Vga, self.vga.unwrap_or(34)),
-                    ]);
+                let mut stages = match std::mem::replace(&mut c.gain, Gain::Auto) {
+                    Gain::Elements(stages) => stages,
+                    _ => Vec::new(),
+                };
+                for (name, value_db) in [(GainElementName::Lna, 16.), (GainElementName::Vga, 34.)] {
+                    if !stages.iter().any(|stage| stage.name == name) {
+                        stages.push(GainElement { name, value_db });
+                    }
                 }
+                c.gain = Gain::Elements(stages);
             }
-            #[cfg(feature = "soapy")]
-            DeviceConfig::Soapy(c) => c.bias_tee = self.bias_tee.unwrap_or(false),
+            #[allow(unreachable_patterns)]
+            _ => (),
         }
     }
 }
@@ -173,6 +116,7 @@ mod tests {
         for (uri, lna, vga) in [
             ("hackrf://", 16., 34.),
             ("hackrf://?lna_gain=24&vga_gain=40", 24., 40.),
+            ("hackrf://?lna_gain=24", 24., 34.),
         ] {
             let s = source(uri);
             assert_eq!(
@@ -197,9 +141,9 @@ mod tests {
     }
     #[test]
     fn mistakes_are_reported() {
-        assert!(error("airspy://0?gian=12").contains("unknown airspy option 'gian'"));
-        assert!(error("hackrf://?serial=1").contains("unknown hackrf option 'serial'"));
-        assert!(error("airspy://0?bias_tee=maybe").contains("invalid bias_tee"));
+        assert!(error("airspy://0?gian=12").contains("Unknown option 'gian' for airspy"));
+        assert!(error("hackrf://?serial=1").contains("Unknown option 'serial' for hackrf"));
+        assert!(error("airspy://0?bias_tee=maybe").contains("Invalid bias_tee"));
         assert!(error("airspy://0?bias_tee").contains("has no value"));
         assert!(error("airspy://0?gain=20&lna_gain=3").contains("not both"));
     }

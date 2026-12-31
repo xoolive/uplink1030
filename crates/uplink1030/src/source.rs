@@ -198,14 +198,6 @@ impl Source {
             rs1030::stream::P6_MIN_AMPLITUDE
         }
     }
-    /// The I or Q amplitude from which the converter saturates.
-    pub fn full_scale(&self) -> f32 {
-        if self.is_airspy() {
-            rs1030::quality::AIRSPY_FULL_SCALE
-        } else {
-            rs1030::quality::FULL_SCALE
-        }
-    }
     pub fn file_path(&self) -> Option<&str> {
         if let Input::File(p) = &self.input {
             Some(p)
@@ -432,7 +424,7 @@ mod tests {
     fn airspy_overrides_reconfigure_hardware() {
         let mut s: Source = "airspy://0?freq=1030M&rate=10M".parse().unwrap();
         assert_eq!(s.sample_rate, 10_000_000);
-        assert_eq!((s.p6_min_amplitude(), s.full_scale()), (0., 0.49));
+        assert_eq!(s.p6_min_amplitude(), 0.);
         assert!(s.is_device());
         s.configure(Some(8_000_000), Some(1_032_000_000), None);
         match s.input {

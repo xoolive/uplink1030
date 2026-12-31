@@ -460,7 +460,7 @@ async fn run() -> Result<(), SourceError> {
         loop {
             let mut samples = 0usize;
             let mut context = new_context();
-            output.receiver(Quality::new(sample_rate, source.full_scale(), device));
+            output.receiver(Quality::new(sample_rate, device));
             if !output.poll(spec, elapsed(received), false)? {
                 quit = true;
                 break;

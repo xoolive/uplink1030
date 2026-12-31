@@ -5,10 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The I or Q amplitude from which a converter saturates.
-pub const FULL_SCALE: f32 = 0.98;
-/// The Airspy samples a real signal, then halved by its conversion to I/Q.
-pub const AIRSPY_FULL_SCALE: f32 = 0.49;
+/// The I or Q amplitude from which a converter saturates. The tuner of an Airspy
+/// may saturate before, near 0.75 with strong signals: not seen here.
+const FULL_SCALE: f32 = 0.98;
 /// Seconds of signal behind the levels, load and recent losses.
 const WINDOW: usize = 10;
 /// One sample in this many is checked for saturation.
@@ -29,7 +28,6 @@ struct Second {
 /// Measures the samples of one connection.
 pub struct Quality {
     rate: f64,
-    full_scale: f32,
     live: bool,
     current: Second,
     seconds: VecDeque<Second>,
@@ -53,10 +51,9 @@ pub struct Report {
 
 impl Quality {
     /// `live`: samples come at their rate, those which do not are lost.
-    pub fn new(sample_rate: u32, full_scale: f32, live: bool) -> Self {
+    pub fn new(sample_rate: u32, live: bool) -> Self {
         Self {
             rate: sample_rate.into(),
-            full_scale,
             live,
             current: Second::default(),
             seconds: VecDeque::new(),
@@ -69,8 +66,7 @@ impl Quality {
         second.samples += chunk.len();
         for s in chunk.iter().step_by(STRIDE) {
             second.checked += 1;
-            second.clipped +=
-                usize::from(s.re.abs() >= self.full_scale || s.im.abs() >= self.full_scale);
+            second.clipped += usize::from(s.re.abs() >= FULL_SCALE || s.im.abs() >= FULL_SCALE);
         }
         if !self.live || chunk.is_empty() {
             return;
@@ -138,7 +134,7 @@ mod tests {
 
     /// Chunks of 10 ms at 100 kS/s; `lost` tells which never come.
     fn receive(seconds: usize, lost: impl Fn(usize) -> bool) -> Quality {
-        let mut quality = Quality::new(100_000, 0.98, true);
+        let mut quality = Quality::new(100_000, true);
         let start = Instant::now();
         for n in 0..seconds * 100 {
             if lost(n) {
@@ -157,7 +153,7 @@ mod tests {
 
     #[test]
     fn a_complete_stream_loses_nothing() {
-        assert_eq!(Quality::new(100_000, 0.98, true).report(), None);
+        assert_eq!(Quality::new(100_000, true).report(), None);
         let report = receive(20, |_| false).report().unwrap();
         let (total, recent) = report.lost.unwrap();
         assert!(total < 0.002 && recent < 0.0002, "{total} {recent}");

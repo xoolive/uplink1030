@@ -2,7 +2,7 @@
 use crate::{
     activity::{Message, Model, Settings},
     downlink::Downlink,
-    reception::{Link, Quality},
+    reception::Link,
     redis::Publisher,
     source::SourceError,
     tui::{Action, End, Status, Ui},
@@ -13,6 +13,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
+use rs1030::quality::Quality;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,

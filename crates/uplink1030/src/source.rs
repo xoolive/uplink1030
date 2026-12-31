@@ -191,22 +191,19 @@ impl Source {
     fn is_airspy(&self) -> bool {
         false
     }
-    /// The amplitude floor of P6 suits the HackRF and recordings; the levels of an
-    /// Airspy are lower, the detection only relies on its noise.
     pub fn p6_min_amplitude(&self) -> f32 {
         if self.is_airspy() {
-            0.
+            rs1030::stream::AIRSPY_P6_MIN_AMPLITUDE
         } else {
-            0.025
+            rs1030::stream::P6_MIN_AMPLITUDE
         }
     }
-    /// The I or Q amplitude from which the converter saturates. The Airspy samples a
-    /// real signal, then halved by its conversion to I/Q.
+    /// The I or Q amplitude from which the converter saturates.
     pub fn full_scale(&self) -> f32 {
         if self.is_airspy() {
-            0.49
+            rs1030::quality::AIRSPY_FULL_SCALE
         } else {
-            0.98
+            rs1030::quality::FULL_SCALE
         }
     }
     pub fn file_path(&self) -> Option<&str> {

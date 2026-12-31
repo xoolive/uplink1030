@@ -1,6 +1,9 @@
 use clap::Parser;
 use num_complex::Complex32;
-use rs1030::stream::{Options, Stream};
+use rs1030::{
+    quality::Quality,
+    stream::{Options, Stream},
+};
 use std::{
     collections::HashSet,
     sync::{
@@ -20,7 +23,7 @@ mod schema;
 mod source;
 mod timestamps;
 mod tui;
-use reception::{Link, Quality, State};
+use reception::{Link, State};
 use source::{Source, SourceError};
 use timestamps::{system_now, ArrivalClock, EventContext};
 

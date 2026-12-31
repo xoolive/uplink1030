@@ -13,6 +13,9 @@ impl UplinkListener for Print {
         eprintln!("error: {message}");
     }
     fn on_spectrum(&self, _: f64, _: u32, _: Vec<f32>) {}
+    fn on_reception(&self, reception: uplink1030_ffi::UplinkReception) {
+        eprintln!("{reception:?}");
+    }
     fn on_stopped(&self) {
         eprintln!("stopped");
     }

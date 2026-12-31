@@ -1,7 +1,7 @@
 //! Responsive presentation and keyboard state; contains no receiver/DSP logic.
 //! Colours, borders, key hints and column conventions follow jet1090's table.
 use crate::activity::{Activity, Model, Panel};
-use crate::reception::{Link, Report, State};
+use crate::reception::{Link, State};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Margin, Rect},
@@ -13,6 +13,7 @@ use ratatui::{
     },
     Frame,
 };
+use rs1030::quality::Report;
 use std::collections::{BTreeMap, BTreeSet};
 
 const BACKGROUND: Color = tailwind::SLATE.c950;

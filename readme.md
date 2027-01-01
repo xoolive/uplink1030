@@ -8,17 +8,19 @@
 
 It shows which radar codes are active around you, which aircraft they interrogate, which registers of the transponders (BDS) they ask for and how often, and the exchanges between aircraft made by TCAS, the system which prevents collisions.
 
-A complete documentation is in [docs](docs/index.md).
+A complete documentation is available at [mode-s.org/uplink1030](https://mode-s.org/uplink1030).
 
 ![uplink1030 in a terminal: a radar with code II3, the aircraft it interrogates, and TCAS exchanges](docs/images/uplink1030.png)
 
 ## Installation
 
-With [Rust](https://rustup.rs):
+Install the latest version with:
 
 ```sh
-cargo install --git https://github.com/xoolive/uplink1030 --features airspy,hackrf uplink1030
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/xoolive/uplink1030/releases/latest/download/uplink1030-installer.sh | sh
 ```
+
+Homebrew, Arch Linux, Windows and Cargo are [also possible](docs/install.md).
 
 ## Usage
 
@@ -73,4 +75,4 @@ With `--redis-url`, events are published on Redis, and annotated with the callsi
 
 ## License
 
-MIT
+[MIT](license.md)

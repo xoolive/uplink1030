@@ -15,7 +15,7 @@ producer | uplink1030 -                    # samples on the standard input
 
 ## Software-defined radio
 
-The [features](install.md#features) of the receivers must be enabled when building.
+Airspy and HackRF are included. SoapySDR needs [a feature](install.md#features) when building.
 
 ### Airspy
 

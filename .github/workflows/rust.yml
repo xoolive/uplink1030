@@ -1,0 +1,60 @@
+name: Rust
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Only SoapySDR needs a system library, the other receivers are in Rust.
+      - name: Install SoapySDR
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsoapysdr-dev pkg-config
+
+      - name: Code formatting
+        run: cargo fmt --all --check
+
+      - name: Code linting
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Without any receiver
+        run: cargo clippy --locked -p uplink1030 --no-default-features --all-targets -- -D warnings
+
+      - name: Check docs
+        env:
+          RUSTDOCFLAGS: "-D rustdoc::all -A rustdoc::private-doc-tests"
+        run: cargo doc --locked --workspace --no-deps
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run tests
+        run: cargo test --locked --release --workspace --features uplink1030/simulate --no-fail-fast
+
+      - name: Run the program
+        shell: bash
+        run: |
+          ./target/release/uplink1030 --version
+          ./target/release/uplink1030 --help > /dev/null

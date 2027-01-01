@@ -114,10 +114,9 @@ impl RationalResampler {
                 // Independent partial sums expose SIMD opportunities without
                 // unsafe code or a dependency on CPU-specific instructions.
                 let mut sums = [Complex32::default(); LANES];
-                for (samples, weights) in window
-                    .chunks_exact(LANES)
-                    .zip(coefficients.chunks_exact(LANES))
-                {
+                let samples = window.as_chunks::<LANES>().0;
+                let weights = coefficients.as_chunks::<LANES>().0;
+                for (samples, weights) in samples.iter().zip(weights) {
                     for lane in 0..LANES {
                         sums[lane] += samples[lane] * weights[lane];
                     }

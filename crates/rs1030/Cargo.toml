@@ -1,9 +1,16 @@
 [package]
 name = "rs1030"
+description = "Decode Mode S interrogations, the uplink on 1030 MHz"
+repository = "https://github.com/xoolive/uplink1030"
+keywords = ["aircraft", "Mode-S", "radar", "TCAS", "decoding"]
+readme = "readme.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 deku.workspace = true

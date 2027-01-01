@@ -1,0 +1,103 @@
+name: Build executables
+
+on:
+    push:
+        branches:
+            - master
+            - main
+    pull_request:
+
+permissions:
+    contents: read
+
+env:
+    GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+    # Run 'dist plan' to determine what tasks we need to do
+    plan:
+        runs-on: "ubuntu-latest"
+        outputs:
+            val: ${{ steps.plan.outputs.manifest }}
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  submodules: recursive
+            - name: Install dist
+              uses: ./.github/actions/setup-dist
+              with:
+                  host: x86_64-unknown-linux-gnu
+            - id: plan
+              run: |
+                  dist plan --output-format=json > plan-dist-manifest.json
+                  echo "dist ran successfully"
+                  cat plan-dist-manifest.json
+                  echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+            - name: "Upload dist-manifest.json"
+              uses: actions/upload-artifact@v7
+              with:
+                  name: artifacts-plan-dist-manifest
+                  path: plan-dist-manifest.json
+
+    # Build and package all the platform-specific things
+    build-local-artifacts:
+        name: build-local-artifacts (${{ join(matrix.targets, ', ') }})
+        needs:
+            - plan
+        if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null }}
+        strategy:
+            fail-fast: false
+            matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
+        runs-on: ${{ matrix.runner }}
+        container: ${{ matrix.container && matrix.container.image || null }}
+        env:
+            BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  submodules: recursive
+            - name: Install Rust non-interactively if not already installed
+              if: ${{ matrix.container }}
+              run: |
+                  if ! command -v cargo > /dev/null 2>&1; then
+                    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+                    echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+                  fi
+            - name: Install dist
+              uses: ./.github/actions/setup-dist
+              with:
+                  host: ${{ matrix.host }}
+            - name: Fetch local artifacts
+              uses: actions/download-artifact@v8
+              with:
+                  pattern: artifacts-*
+                  path: target/distrib/
+                  merge-multiple: true
+            - name: Install dependencies
+              run: |
+                  ${{ matrix.packages_install }}
+            - name: Build artifacts
+              shell: bash
+              run: |
+                  # cargo-dist fetches axoupdater on every build, without a download cache.
+                  # Retrying reuses Cargo's compiled output if only packaging failed.
+                  bash .github/scripts/retry.sh bash -c 'dist build "$@" > dist-manifest.json' -- --print=linkage --output-format=json ${{ matrix.dist_args }}
+                  echo "dist ran successfully"
+            - id: cargo-dist
+              name: Post-build
+              shell: bash
+              run: |
+                  {
+                      echo "paths<<EOF"
+                      dist print-upload-files-from-manifest --manifest dist-manifest.json
+                      echo "EOF"
+                  } >> "$GITHUB_OUTPUT"
+
+                  cp dist-manifest.json "$BUILD_MANIFEST_NAME"
+            - name: "Upload artifacts"
+              uses: actions/upload-artifact@v7
+              with:
+                  name: artifacts-build-local-${{ join(matrix.targets, '_') }}
+                  path: |
+                      ${{ steps.cargo-dist.outputs.paths }}
+                      ${{ env.BUILD_MANIFEST_NAME }}

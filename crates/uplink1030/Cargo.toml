@@ -1,14 +1,22 @@
 [package]
 name = "uplink1030"
+description = "Receive and decode Mode S interrogations on 1030 MHz"
+repository = "https://github.com/xoolive/uplink1030"
+homepage = "https://mode-s.org/uplink1030/"
+keywords = ["aircraft", "Mode-S", "radar", "TCAS", "SDR"]
+readme = "../../readme.md"
 default-run = "uplink1030"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 desperado.workspace = true
-rs1030 = { path = "../rs1030" }
+rs1030 = { version = "0.1.0", path = "../rs1030" }
 serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
@@ -23,9 +31,11 @@ crossterm = "0.29"
 ratatui = "0.30"
 redis = { version = "1.0.4", features = ["tokio-comp"] }
 
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
+
 [features]
-default = ["file"]
-file = []
+default = ["airspy", "hackrf"]
 hackrf = ["desperado/hackrf"]
 soapy = ["desperado/soapy"]
 airspy = ["desperado/airspy"]

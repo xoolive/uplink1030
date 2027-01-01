@@ -1,0 +1,23 @@
+# Maintainer: Xavier Olive <git@xoolive.org>
+# The version and checksums are filled in by .github/workflows/aur.yml.
+pkgname=uplink1030-bin
+pkgver=0.0.0
+pkgrel=1
+pkgdesc="Receive and decode Mode S interrogations on 1030 MHz"
+arch=('x86_64' 'aarch64')
+url="https://github.com/xoolive/uplink1030"
+license=('MIT')
+provides=('uplink1030')
+conflicts=('uplink1030')
+
+source_x86_64=("uplink1030-${pkgver}-x86_64-unknown-linux-gnu.tar.xz::${url}/releases/download/v${pkgver}/uplink1030-x86_64-unknown-linux-gnu.tar.xz")
+source_aarch64=("uplink1030-${pkgver}-aarch64-unknown-linux-gnu.tar.xz::${url}/releases/download/v${pkgver}/uplink1030-aarch64-unknown-linux-gnu.tar.xz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    cd "uplink1030-${CARCH}-unknown-linux-gnu"
+    install -Dm755 "uplink1030" "${pkgdir}/usr/bin/uplink1030"
+    install -Dm644 "readme.md" "${pkgdir}/usr/share/doc/uplink1030/readme.md"
+    install -Dm644 "license.md" "${pkgdir}/usr/share/licenses/${pkgname}/license.md"
+}

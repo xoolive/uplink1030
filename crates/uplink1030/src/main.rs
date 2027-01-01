@@ -1,3 +1,5 @@
+//! Receive and decode Mode S interrogations on 1030 MHz, in a terminal or as JSON.
+
 use clap::Parser;
 use num_complex::Complex32;
 use rs1030::{
@@ -30,6 +32,7 @@ use timestamps::{system_now, ArrivalClock, EventContext};
 #[derive(Parser, Debug)]
 #[command(
     name = "uplink1030",
+    version,
     about = "Native streaming Mode S 1030 MHz receiver (JSONL / interactive)"
 )]
 struct Args {
@@ -191,6 +194,9 @@ fn same_file(a: &str, b: &str) -> bool {
             use std::os::unix::fs::MetadataExt;
             return a.dev() == b.dev() && a.ino() == b.ino();
         }
+        // Opens the files, which would block on a Unix pipe.
+        #[cfg(windows)]
+        return same_file::is_same_file(a, b).unwrap_or(false);
     }
     false
 }

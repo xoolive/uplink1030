@@ -148,7 +148,9 @@ fn fractional_input_rate_resamples_and_preserves_time_coordinates() {
     let raw = waveform();
     let dc = Complex32::new(0.08, -0.03);
     let input: Vec<_> = raw
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .enumerate()
         .map(|(n, b)| {
             let x = Complex32::new(

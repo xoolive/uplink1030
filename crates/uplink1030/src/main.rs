@@ -1,3 +1,5 @@
+//! Receive and decode Mode S interrogations on 1030 MHz, in a terminal or as JSON.
+
 use clap::Parser;
 use num_complex::Complex32;
 use rs1030::{
@@ -30,6 +32,7 @@ use timestamps::{system_now, ArrivalClock, EventContext};
 #[derive(Parser, Debug)]
 #[command(
     name = "uplink1030",
+    version,
     about = "Native streaming Mode S 1030 MHz receiver (JSONL / interactive)"
 )]
 struct Args {

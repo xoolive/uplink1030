@@ -1,3 +1,5 @@
+#![doc = include_str!("../readme.md")]
+
 pub mod bits;
 pub mod crc;
 pub mod decode;

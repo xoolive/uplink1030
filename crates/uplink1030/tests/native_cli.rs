@@ -392,19 +392,16 @@ fn protects_whitelist_and_existing_output_on_tui_error() {
         .unwrap();
     assert!(!result.status.success());
     assert_eq!(std::fs::read_to_string(&output.0).unwrap(), "unchanged");
-    #[cfg(unix)]
-    {
-        let alias = Fixture::new("cf32");
-        std::fs::hard_link(&input.0, &alias.0).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_uplink1030"))
-            .arg(&input.0)
-            .arg("-o")
-            .arg(&alias.0)
-            .output()
-            .unwrap();
-        assert!(!result.status.success());
-        assert_eq!(std::fs::read(&input.0).unwrap(), waveform());
-    }
+    let alias = Fixture::new("cf32");
+    std::fs::hard_link(&input.0, &alias.0).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_uplink1030"))
+        .arg(&input.0)
+        .arg("-o")
+        .arg(&alias.0)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(std::fs::read(&input.0).unwrap(), waveform());
 }
 
 #[test]

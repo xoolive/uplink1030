@@ -31,6 +31,9 @@ crossterm = "0.29"
 ratatui = "0.30"
 redis = { version = "1.0.4", features = ["tokio-comp"] }
 
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
+
 [features]
 default = ["airspy", "hackrf"]
 hackrf = ["desperado/hackrf"]

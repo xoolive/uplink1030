@@ -464,10 +464,20 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(gqrx_cs16.format, IqFormat::Cs16);
-        let uri: Source = "file:///tmp/Mobile%20Documents/test.cf32?rate=8M"
-            .parse()
-            .unwrap();
-        assert!(matches!(uri.input, Input::File(p) if p == "/tmp/Mobile Documents/test.cf32"));
+        // On Windows, an absolute path has a drive.
+        let (uri, path) = if cfg!(windows) {
+            (
+                "file:///C:/Mobile%20Documents/test.cf32?rate=8M",
+                r"C:\Mobile Documents\test.cf32",
+            )
+        } else {
+            (
+                "file:///tmp/Mobile%20Documents/test.cf32?rate=8M",
+                "/tmp/Mobile Documents/test.cf32",
+            )
+        };
+        let uri: Source = uri.parse().unwrap();
+        assert!(matches!(uri.input, Input::File(p) if p == path));
         assert_eq!(uri.sample_rate, 8_000_000);
     }
     #[test]

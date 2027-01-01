@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Run tests
-        run: cargo test --locked --release --workspace --features uplink1030/simulate
+        run: cargo test --locked --release --workspace --features uplink1030/simulate --no-fail-fast
 
       - name: Run the program
         shell: bash

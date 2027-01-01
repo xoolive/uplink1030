@@ -1,0 +1,25 @@
+/* The green of the logo (#34c759), darker: white text and links stay readable. */
+[data-md-color-primary="uplink1030"] {
+  --md-primary-fg-color: #1c7a37;
+  --md-primary-fg-color--light: #34c759;
+  --md-primary-fg-color--dark: #145a28;
+  --md-primary-bg-color: #ffffff;
+  --md-primary-bg-color--light: rgba(255, 255, 255, 0.7);
+  --md-footer-bg-color: #1c7a37;
+  --md-footer-bg-color--dark: #145a28;
+}
+
+/* Links on a dark page. */
+[data-md-color-scheme="slate"][data-md-color-primary="uplink1030"] {
+  --md-typeset-a-color: #5fd97f;
+}
+
+/* The current page in the menu, and what the mouse is over. */
+[data-md-color-accent="uplink1030"] {
+  --md-accent-fg-color: #1c7a37;
+  --md-accent-fg-color--transparent: rgba(52, 199, 89, 0.12);
+}
+
+[data-md-color-scheme="slate"][data-md-color-accent="uplink1030"] {
+  --md-accent-fg-color: #5fd97f;
+}

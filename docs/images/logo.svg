@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The dish is "satellite-dish" from Lucide (https://lucide.dev), ISC licence -->
+  <circle cx="512" cy="512" r="490" fill="#34c759"/>
+  <g transform="translate(212 212) scale(25)" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M2.826 10.459A8 8 0 0 0 13.541 21.174C14.099 20.9 14.164 20.164 13.724 19.724L4.276 10.276C3.836 9.836 3.1 9.901 2.826 10.459Z"/>
+    <path d="M9 15l4-4"/>
+    <path d="M18 12a6 6 0 0 0-6-6"/>
+    <path d="M22 12A10 10 0 0 0 12 2"/>
+  </g>
+</svg>
